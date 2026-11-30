@@ -1949,7 +1949,7 @@ function fillDatasetIntoConfigs(repoId, taskPrompt) {
   if (out) {
     out.innerHTML = `
       <div class="card-head-inline">
-        <strong>已同步至「5. 数据采集」与「7. VLA 云端训练」配置</strong>
+        <strong>已同步至「5. 数据采集」与「7. 模型训练」配置</strong>
         <span class="chip chip-ok">dataset_name=${cleanName}</span>
       </div>
       <div class="muted">英文指令 (single_task): <code>${prompt}</code></div>
