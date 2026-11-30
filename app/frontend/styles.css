@@ -2372,3 +2372,75 @@ html[data-theme="dark"] .anomaly-toast.toast-warn {
   align-items: center;
   justify-content: center;
 }
+
+/* Tab 5 Prominent Live Collect Stage Banner & Dataset Group Rows */
+.collect-stage-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-viewport);
+  font-size: 13px;
+}
+
+.collect-stage-banner.stage-recording {
+  background: rgba(220, 38, 38, 0.10);
+  border-color: rgba(220, 38, 38, 0.45);
+  color: #B91C1C;
+}
+
+.collect-stage-banner.stage-resetting {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(217, 119, 6, 0.55);
+  color: #B45309;
+}
+
+.collect-stage-banner.stage-saving {
+  background: rgba(37, 99, 235, 0.10);
+  border-color: rgba(37, 99, 235, 0.45);
+  color: #1D4ED8;
+}
+
+.collect-stage-banner.stage-completed {
+  background: rgba(22, 163, 74, 0.12);
+  border-color: rgba(22, 163, 74, 0.45);
+  color: #15803D;
+}
+
+html[data-theme="dark"] .collect-stage-banner.stage-recording { color: #FCA5A5; }
+html[data-theme="dark"] .collect-stage-banner.stage-resetting { color: #FCD34D; }
+html[data-theme="dark"] .collect-stage-banner.stage-saving { color: #93C5FD; }
+html[data-theme="dark"] .collect-stage-banner.stage-completed { color: #86EFAC; }
+
+.collect-stage-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.ep-group-row {
+  background: var(--bg-viewport);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ep-group-row td {
+  font-weight: 600;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ep-group-row:hover td {
+  background: var(--bg-hover);
+}
+
+.ep-sub-indent {
+  padding-left: 18px !important;
+  color: var(--text-secondary);
+}

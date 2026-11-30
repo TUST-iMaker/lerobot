@@ -543,7 +543,10 @@
 
             <div class="card flex-card" id="linear-teach-card" data-testid="linear-teach-card" style="flex:1.15;min-height:170px">
               <div class="panel-header">
-                <h3>连续轨迹示教与线性回放 (主示教 → 从跟随 → 线性回放)</h3>
+                <div class="btn-group">
+                  <h3>连续轨迹示教与线性回放</h3>
+                  <span class="status-tag tag-ok" title="此处回放会直接驱动真实从臂复现轨迹">真机回放区（驱动真实从臂）</span>
+                </div>
                 <div class="btn-group">
                   <input id="linear-teach-name" type="text" value="demo_linear_01" placeholder="轨迹名称" style="width:130px" />
                   <input id="linear-teach-duration" type="number" value="30" min="2" max="300" title="最大录制秒数" style="width:64px" />
@@ -608,7 +611,7 @@
                 </div>
                 <div class="btn-group">
                   <span id="collect-live-actions" class="btn-group" hidden>
-                    <button type="button" class="btn btn-xs btn-secondary" id="btn-collect-next" title="提前保存当前回合 (快捷键 →)">完成本条 (→)</button>
+                    <button type="button" class="btn btn-xs btn-primary" id="btn-collect-next" title="完成当前回合或开始下一回合 (快捷键 空格 / →)">完成本条 (空格/→)</button>
                     <button type="button" class="btn btn-xs btn-secondary" id="btn-collect-rerecord" title="丢弃当前回合重录 (快捷键 ←)">重录本条 (←)</button>
                   </span>
                   <button type="button" class="btn btn-xs btn-primary" data-testid="btn-start-collect" id="btn-start-collect">开始采集</button>
@@ -616,9 +619,14 @@
                 </div>
               </div>
 
+              <div id="collect-stage-banner" class="collect-stage-banner" hidden>
+                <span class="collect-stage-dot" id="collect-stage-dot"></span>
+                <strong id="collect-stage-banner-text">准备中...</strong>
+              </div>
+
               <div class="form-grid-6">
                 <label>
-                  <span>数据集名称 (禁用 eval_)</span>
+                  <span>数据集名称 (同名自动续录)</span>
                   <input id="collect-dataset" type="text" value="yyzmiao_pick_cube_demo" />
                 </label>
                 <label>
@@ -634,8 +642,8 @@
                   <input id="collect-ep-time" type="number" min="0" max="600" value="0" />
                 </label>
                 <label>
-                  <span>复位间隔(s)</span>
-                  <input id="collect-reset-time" type="number" min="0" max="60" value="3" />
+                  <span>回合等待(s, 0=按空格)</span>
+                  <input id="collect-reset-time" type="number" min="0" max="60" value="0" />
                 </label>
                 <label>
                   <span>帧率 (FPS)</span>
@@ -682,13 +690,19 @@
             <div class="collect-split-wrap" id="collect-split-wrap">
               <div class="card flex-card" id="collect-episodes-card" style="flex:1 1 52%;min-width:280px">
                 <div class="panel-header">
-                  <h3>已落盘 Episode 列表</h3>
-                  <button type="button" class="btn btn-xs btn-secondary" id="btn-refresh-episodes">刷新列表</button>
+                  <div class="btn-group">
+                    <h3>已落盘 Episode 列表</h3>
+                    <span class="status-tag tag-mono" title="此处回放仅驱动左侧 3D 虚拟机械臂核验数据，不会带动真机">仅 3D 仿真回放</span>
+                  </div>
+                  <div class="btn-group">
+                    <button type="button" class="btn btn-xs btn-secondary" id="btn-goto-teaching-replay" title="跳转到「4. 示教与表演」用真机从臂回放轨迹">真机回放 → 4.示教</button>
+                    <button type="button" class="btn btn-xs btn-secondary" id="btn-refresh-episodes">刷新列表</button>
+                  </div>
                 </div>
                 <div class="table-wrap flex-table">
                   <table>
                     <thead>
-                      <tr><th>数据集</th><th>Episode</th><th>任务指令</th><th>帧数/FPS</th><th>来源</th><th>操作</th></tr>
+                      <tr><th>数据集 / Episode</th><th>任务指令</th><th>帧数/FPS</th><th>时间</th><th>来源</th><th>3D 仿真</th></tr>
                     </thead>
                     <tbody id="episodes-tbody">
                       <tr><td colspan="6" class="muted">暂无已保存的 Episode。</td></tr>
@@ -720,8 +734,9 @@
                   </div>
                   <div id="ep-video-box" class="ep-video-grid" hidden></div>
                   <div class="btn-group mt-6" id="ep-inspector-actions" hidden>
-                    <button type="button" class="btn btn-xs btn-primary" id="btn-inspector-replay">3D 舞台回放</button>
+                    <button type="button" class="btn btn-xs btn-primary" id="btn-inspector-replay">3D 仿真回放</button>
                     <button type="button" class="btn btn-xs btn-danger" id="btn-inspector-delete">删除此条</button>
+                    <span class="mono-meta" style="font-size:11px">（真机复现请前往「4. 示教与表演」）</span>
                   </div>
                 </div>
               </div>
@@ -904,6 +919,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=2026112407"></script>
+  <script type="module" src="/static/app.js?v=2026113002"></script>
 </body>
 </html>

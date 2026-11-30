@@ -1322,6 +1322,49 @@ function scheduleCameraLoop() {
   refreshCameraImagesOnce(false);
 }
 
+function renderCollectStageBanner(wf, statusObj) {
+  const banner = $("collect-stage-banner");
+  const txtEl = $("collect-stage-banner-text");
+  const btnNext = $("btn-collect-next");
+  const stage = statusObj?.collect_stage || "idle";
+  const stageText = statusObj?.collect_stage_text || "";
+  state.collectStage = stage;
+
+  if (btnNext) {
+    btnNext.textContent = stage === "resetting" ? "开始下一条 (空格/→)" : "完成本条 (空格/→)";
+  }
+  if (!banner || !txtEl) return;
+  if (wf !== "collect" && stage !== "completed") {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  banner.className = "collect-stage-banner";
+  if (stage === "recording_ep") {
+    banner.classList.add("stage-recording");
+    txtEl.textContent = stageText || "正在录制当前回合 · 完成后按 [空格 / →] 进入下一回合";
+  } else if (stage === "resetting") {
+    banner.classList.add("stage-resetting");
+    txtEl.textContent = stageText || "请摆放物体，准备好后按 [空格 / →] 开始下一条";
+  } else if (stage === "saving" || stage === "preparing") {
+    banner.classList.add("stage-saving");
+    txtEl.textContent = stageText || "正在处理数据...";
+  } else if (stage === "completed") {
+    banner.classList.add("stage-completed");
+    txtEl.textContent = stageText || "采集完成，数据已落盘！";
+  } else {
+    banner.hidden = true;
+  }
+}
+
+function formatShortTimestamp(isoStr) {
+  if (!isoStr) return "-";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 16);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function applyWorkflowStatus(statusObj) {
   if (!statusObj) return;
   const wf = statusObj.active_workflow || "idle";
@@ -1345,6 +1388,7 @@ function applyWorkflowStatus(statusObj) {
   }
   const colLive = $("collect-live-actions");
   if (colLive) colLive.hidden = wf !== "collect";
+  renderCollectStageBanner(wf, statusObj);
   if (Array.isArray(statusObj.logs)) renderLogs(statusObj.logs);
   if (statusObj.calibration) renderCalibrationState(statusObj.calibration);
   if (wf !== "idle") scheduleCameraLoop();
@@ -1774,8 +1818,48 @@ async function refreshEpisodes() {
     tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无已保存的 Episode。</td></tr>';
     return;
   }
-  tbody.innerHTML = eps
-    .map((ep) => {
+  if (!state.collapsedDatasets) state.collapsedDatasets = new Set();
+
+  // Group episodes by dataset name (preserving newest-dataset-first order from backend)
+  const groups = new Map();
+  for (const ep of eps) {
+    const key = ep.dataset || "unknown";
+    if (!groups.has(key)) {
+      groups.set(key, {
+        dataset: key,
+        source: ep.source || "dry_run",
+        hasVideo: Boolean(ep.has_video),
+        latestAt: ep.created_at || "",
+        task: ep.task || "",
+        items: [],
+      });
+    }
+    const g = groups.get(key);
+    g.items.push(ep);
+    if (ep.source === "real") g.source = "real";
+    if (ep.has_video) g.hasVideo = true;
+    if ((ep.created_at || "") > g.latestAt) g.latestAt = ep.created_at || "";
+    if (!g.task && ep.task) g.task = ep.task;
+  }
+
+  const rowsHtml = [];
+  for (const g of groups.values()) {
+    const collapsed = state.collapsedDatasets.has(g.dataset);
+    const arrow = collapsed ? "▶" : "▼";
+    const gSrcTag =
+      g.source === "real"
+        ? `<span class="status-tag tag-ok">真机${g.hasVideo ? "+MP4" : ""}</span>`
+        : `<span class="status-tag tag-mono">仿真</span>`;
+    rowsHtml.push(`
+      <tr class="ep-group-row" data-group-ds="${g.dataset}" title="点击展开/收起同名数据集下的全部回合">
+        <td colspan="2">${arrow} <strong>${g.dataset}</strong> <span class="mono-meta">(${g.items.length} 条)</span></td>
+        <td class="ep-cell-nowrap mono-meta">${g.items[0]?.fps || 30}Hz</td>
+        <td class="ep-cell-nowrap mono-meta">${formatShortTimestamp(g.latestAt)}</td>
+        <td class="ep-cell-nowrap">${gSrcTag}</td>
+        <td class="ep-cell-nowrap"><button type="button" class="btn btn-xs btn-secondary btn-ds-resume" data-dataset="${g.dataset}" data-task="${(g.task || "").replace(/"/g, "&quot;")}" title="填入上方输入框，继续向同名数据集追加录制">续录</button></td>
+      </tr>
+    `);
+    for (const ep of g.items) {
       const isSelected =
         state.selectedEpisode &&
         state.selectedEpisode.dataset === ep.dataset &&
@@ -1784,16 +1868,38 @@ async function refreshEpisodes() {
         ep.source === "real"
           ? `<span class="status-tag tag-ok">真机${ep.has_video ? "+MP4" : ""}</span>`
           : `<span class="status-tag tag-mono">仿真</span>`;
-      return `<tr class="ep-row-clickable${isSelected ? " ep-row-selected" : ""}" data-dataset="${ep.dataset}" data-ep="${ep.episode_index}">
-        <td class="ep-cell-nowrap"><strong>${ep.dataset}</strong></td>
-        <td class="ep-cell-nowrap">#${ep.episode_index}</td>
-        <td class="ep-cell-task" title="${ep.task || ""}">${ep.task || "-"}</td>
-        <td class="joint-values ep-cell-nowrap">${ep.num_frames}/${ep.fps}Hz</td>
-        <td class="ep-cell-nowrap">${srcTag}</td>
-        <td class="ep-cell-nowrap"><button type="button" class="btn btn-xs btn-primary btn-ep-stick-replay" data-dataset="${ep.dataset}" data-ep="${ep.episode_index}">回放</button></td>
-      </tr>`;
-    })
-    .join("");
+      rowsHtml.push(`
+        <tr class="ep-row-clickable${isSelected ? " ep-row-selected" : ""}" data-dataset="${ep.dataset}" data-ep="${ep.episode_index}"${collapsed ? " hidden" : ""}>
+          <td class="ep-cell-nowrap ep-sub-indent">└ #${ep.episode_index}</td>
+          <td class="ep-cell-task" title="${ep.task || ""}">${ep.task || "-"}</td>
+          <td class="joint-values ep-cell-nowrap">${ep.num_frames}/${ep.fps}Hz</td>
+          <td class="ep-cell-nowrap mono-meta">${formatShortTimestamp(ep.created_at)}</td>
+          <td class="ep-cell-nowrap">${srcTag}</td>
+          <td class="ep-cell-nowrap"><button type="button" class="btn btn-xs btn-primary btn-ep-stick-replay" data-dataset="${ep.dataset}" data-ep="${ep.episode_index}">3D 仿真</button></td>
+        </tr>
+      `);
+    }
+  }
+  tbody.innerHTML = rowsHtml.join("");
+
+  tbody.querySelectorAll("tr.ep-group-row").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const ds = tr.dataset.groupDs;
+      if (state.collapsedDatasets.has(ds)) state.collapsedDatasets.delete(ds);
+      else state.collapsedDatasets.add(ds);
+      refreshEpisodes();
+    });
+  });
+
+  tbody.querySelectorAll(".btn-ds-resume").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if ($("collect-dataset")) $("collect-dataset").value = btn.dataset.dataset || "";
+      if (btn.dataset.task && $("collect-task")) $("collect-task").value = btn.dataset.task;
+      validateCollectSpecUI();
+      showFeedbackToast(`已填入「${btn.dataset.dataset}」，点击「开始采集」即可续录追加新回合`, "ok");
+    });
+  });
 
   tbody.querySelectorAll("tr.ep-row-clickable").forEach((tr) => {
     tr.addEventListener("click", () => {
@@ -2451,6 +2557,7 @@ function connectTelemetryBus() {
         }
         const colLive = $("collect-live-actions");
         if (colLive) colLive.hidden = wf !== "collect";
+        renderCollectStageBanner(wf, msg.workflow_status);
       }
       if (Array.isArray(msg.log_tail)) renderLogs(msg.log_tail);
       if (msg.calibration) renderCalibrationState(msg.calibration);
@@ -2690,7 +2797,12 @@ function bindActions() {
     if (res.ok) {
       renderHardwareProbe(res.data);
       refreshCameraImagesOnce();
-      appendLocalLog("已完成硬件重新探测。");
+      const cands = (res.data.serial_ports || []).filter((p) => p.is_robot_candidate).map((p) => p.device);
+      appendLocalLog(`已完成硬件重新探测: USB串口=${cands.join(", ") || "无"}`);
+      showFeedbackToast(
+        cands.length ? `已探测到 ${cands.length} 个串口: ${cands.join(", ")}` : "未探测到可用 USB 串口（请检查数据线与设备管理器）",
+        cands.length ? "ok" : "warn"
+      );
     }
   });
 
@@ -2702,7 +2814,17 @@ function bindActions() {
     if (res.ok) {
       renderHardwareProbe(res.data);
       refreshCameraImagesOnce();
-      appendLocalLog("已自动识别并保存主从臂串口与摄像头配置。");
+      const cands = (res.data.serial_ports || []).filter((p) => p.is_robot_candidate).map((p) => p.device);
+      appendLocalLog(`已自动识别并保存主从臂串口与摄像头配置: ${cands.join(", ") || "无"}`);
+      if (cands.length >= 2) {
+        showFeedbackToast(`已识别双臂串口 (${cands.join(", ")}) 并保存到 .env`, "ok");
+      } else if (cands.length === 1) {
+        showFeedbackToast(`仅检测到 1 个可用 USB 串口 (${cands[0]})；另一路请确认是否插紧或用了仅充电线`, "warn");
+      } else {
+        showFeedbackToast("未检测到可用 USB 机械臂串口（系统已忽略蓝牙虚拟串口）", "warn");
+      }
+    } else {
+      showAnomalyToast(res.error || res.data?.detail || "自动识别硬件失败");
     }
   });
 
@@ -2924,6 +3046,7 @@ function bindActions() {
   });
 
   document.addEventListener("keydown", async (ev) => {
+    if (state.activeWorkflow === "collect") return;
     if (!$("chk-wasd-enable")?.checked) return;
     const activeEl = document.activeElement;
     const isTextInput =
@@ -3200,7 +3323,7 @@ function bindActions() {
     const single_task = ($("collect-task")?.value || "").trim() || "Pick up the red cube and place it into the tray";
     const num_episodes = Number($("collect-episodes")?.value || 5);
     const episode_time_s = Number($("collect-ep-time")?.value ?? 0);
-    const reset_time_s = Number($("collect-reset-time")?.value ?? 3);
+    const reset_time_s = Number($("collect-reset-time")?.value ?? 0);
     const fps = Number($("collect-fps")?.value || 30);
     state.liveCollectFrames = [];
     switchInspectorToLive();
@@ -3241,7 +3364,12 @@ function bindActions() {
       method: "POST",
       body: JSON.stringify({ action: "next" }),
     });
-    if (res.ok) showFeedbackToast("已触发「完成本条」保存", "ok");
+    if (res.ok) {
+      showFeedbackToast(
+        state.collectStage === "resetting" ? "开始录制下一回合！" : "已触发「完成本条」保存",
+        "ok"
+      );
+    }
   });
 
   $("btn-collect-rerecord")?.addEventListener("click", async () => {
@@ -3252,11 +3380,16 @@ function bindActions() {
     if (res.ok) showFeedbackToast("已丢弃本条，准备重录", "warn");
   });
 
+  $("btn-goto-teaching-replay")?.addEventListener("click", () => {
+    document.querySelector('.tab-btn[data-tab="teaching"]')?.click();
+    showFeedbackToast("已切换到「4. 示教与表演」，可在此驱动真机从臂线性回放", "info");
+  });
+
   document.addEventListener("keydown", (ev) => {
     if (state.activeWorkflow !== "collect") return;
     const tag = (document.activeElement?.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    if (ev.key === "ArrowRight") {
+    if (ev.key === "ArrowRight" || ev.code === "Space" || ev.key === " ") {
       ev.preventDefault();
       $("btn-collect-next")?.click();
     } else if (ev.key === "ArrowLeft") {

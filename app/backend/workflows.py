@@ -1827,12 +1827,12 @@ class WorkflowManager:
                                 if ep_frames % max(1, fps // 3) == 0:
                                     if unlimited:
                                         self._collect_stage_text = (
-                                            f"录制第 {ep_num}/{num_episodes} 条 · 已录 {elapsed_ep:.1f}s（手动模式，按 → 完成本条）"
+                                            f"正在录制第 {ep_num}/{num_episodes} 条 · 已录 {elapsed_ep:.1f}s（按 [空格 / →] 完成本条，[←] 重录）"
                                         )
                                     else:
                                         rem_ep = max(0.0, episode_time_s - elapsed_ep)
                                         self._collect_stage_text = (
-                                            f"录制第 {ep_num}/{num_episodes} 条 · 剩余 {rem_ep:.1f}s/{episode_time_s:.0f}s（按 → 提前完成）"
+                                            f"正在录制第 {ep_num}/{num_episodes} 条 · 剩余 {rem_ep:.1f}s/{episode_time_s:.0f}s（按 [空格 / →] 完成本条）"
                                         )
                                 leader, follower, _ = self.simulator.snapshot()
                                 frame: dict[str, Any] = {
@@ -1898,21 +1898,35 @@ class WorkflowManager:
                                 stop_all = True
                             break
 
-                        if not stop_all and ep_num < num_episodes and reset_time_s > 0:
+                        if not stop_all and ep_num < num_episodes:
                             self._collect_stage = "resetting"
-                            t_rst = time.monotonic()
-                            while (time.monotonic() - t_rst) < reset_time_s:
-                                rem_s = max(0.0, reset_time_s - (time.monotonic() - t_rst))
+                            if reset_time_s <= 0:
                                 self._collect_stage_text = (
-                                    f"复位间隔 {rem_s:.1f}s（准备第 {ep_num + 1}/{num_episodes} 条，按 → 跳过）"
+                                    f"第 {ep_num} 条已保存！请摆放物体，准备好后按 [空格 / →] 开始第 {ep_num + 1}/{num_episodes} 条"
                                 )
-                                if self._collect_action_ev is not None and self._collect_action_ev.is_set():
-                                    if self._collect_action_cmd == "stop":
-                                        stop_all = True
-                                    self._collect_action_cmd = None
-                                    self._collect_action_ev.clear()
-                                    break
-                                await asyncio.sleep(0.1)
+                                self._notify_motion()
+                                while True:
+                                    if self._collect_action_ev is not None and self._collect_action_ev.is_set():
+                                        if self._collect_action_cmd == "stop":
+                                            stop_all = True
+                                        self._collect_action_cmd = None
+                                        self._collect_action_ev.clear()
+                                        break
+                                    await asyncio.sleep(0.08)
+                            else:
+                                t_rst = time.monotonic()
+                                while (time.monotonic() - t_rst) < reset_time_s:
+                                    rem_s = max(0.0, reset_time_s - (time.monotonic() - t_rst))
+                                    self._collect_stage_text = (
+                                        f"第 {ep_num} 条已保存 · {rem_s:.1f}s 后自动开始第 {ep_num + 1}/{num_episodes} 条（按 [空格 / →] 立即开始）"
+                                    )
+                                    if self._collect_action_ev is not None and self._collect_action_ev.is_set():
+                                        if self._collect_action_cmd == "stop":
+                                            stop_all = True
+                                        self._collect_action_cmd = None
+                                        self._collect_action_ev.clear()
+                                        break
+                                    await asyncio.sleep(0.1)
 
                     self._collect_stage = "completed"
                     self._collect_stage_text = f"采集完成：{safe_ds}（已落盘标准 LeRobotDataset v3.0）"
@@ -2212,6 +2226,21 @@ class WorkflowManager:
                     )
                 except Exception:
                     continue
+        # Sort newest datasets first (by latest created_at per dataset), then episode_index ascending
+        ds_latest: dict[str, str] = {}
+        for ep in episodes:
+            ds_key = str(ep.get("dataset", ""))
+            ts = str(ep.get("created_at", ""))
+            if ts > ds_latest.get(ds_key, ""):
+                ds_latest[ds_key] = ts
+        episodes.sort(
+            key=lambda e: (
+                ds_latest.get(str(e.get("dataset", "")), ""),
+                str(e.get("dataset", "")),
+                -int(e.get("episode_index", 0)),
+            ),
+            reverse=True,
+        )
         try:
             root_str = str(self.config.datasets_dir.relative_to(self.config.workspace_root)).replace("\\", "/")
         except ValueError:

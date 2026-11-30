@@ -143,7 +143,7 @@ class CollectStartRequest(BaseModel):
     task: str | None = None
     num_episodes: int = Field(default=2, ge=1, le=200)
     episode_time_s: float = Field(default=30.0, ge=0.0, le=600.0)
-    reset_time_s: float = Field(default=3.0, ge=0.0, le=120.0)
+    reset_time_s: float = Field(default=0.0, ge=0.0, le=120.0)
     fps: int = Field(default=30, ge=1, le=120)
     push_to_hub: bool = False
 
@@ -414,11 +414,7 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
     @fastapi_app.post("/api/hardware/config")
     async def hardware_config(req: HardwareConfigRequest) -> dict[str, Any]:
         rt = _rt()
-        if req.auto_detect:
-            serial_ports = await asyncio.to_thread(rt.hardware.probe_serial_ports)
-            cameras = await asyncio.to_thread(rt.hardware.probe_cameras)
-            rt.hardware.auto_match_devices(serial_ports, cameras, force=True)
-        else:
+        if not req.auto_detect:
             f_port = (
                 req.follower_port.strip()
                 if req.follower_port is not None
@@ -476,8 +472,25 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
             if req.wrist_camera_id is not None:
                 rt.config.wrist_camera_id = wrist_cam or "none"
 
+        await asyncio.to_thread(rt.workflows.release_cameras)
+        probe_data = await asyncio.to_thread(
+            rt.hardware.probe,
+            auto_match=bool(req.auto_detect),
+            force_match=bool(req.auto_detect),
+        )
         saved_env = rt.config.save_device_overrides(persist_env=req.persist_env)
-        probe_data = await asyncio.to_thread(rt.hardware.probe, auto_match=bool(req.auto_detect))
+        # Rebind live real_to_sim monitor when idle so newly detected/selected COM ports take effect immediately
+        if (
+            rt.hardware.active_mode == "real"
+            and rt.workflows.active_workflow == "idle"
+            and rt.workflows.bridge.direction in ("real_to_sim", "sim_to_real")
+        ):
+            await asyncio.to_thread(
+                rt.workflows.bridge.disconnect,
+                return_to_rest=False,
+                keep_torque=False,
+            )
+            await rt.workflows.resume_real_monitor_if_idle()
         probe_data["robot_profile"] = rt.config.load_robot_profile()
         probe_data["saved_env"] = saved_env
         probe_data["persisted_to_env"] = req.persist_env
