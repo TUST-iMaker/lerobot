@@ -124,6 +124,13 @@ class LinearReplayRequest(BaseModel):
     fps: int = Field(default=30, ge=10, le=60)
 
 
+class LinearDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    episode: int = Field(default=0, ge=0)
+    delete_group: bool = False
+
+
 class CollectEpisodeActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["next", "rerecord", "stop"]
@@ -132,7 +139,8 @@ class CollectEpisodeActionRequest(BaseModel):
 class CollectEpisodeDeleteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_name: str = Field(min_length=1, max_length=100)
-    episode_index: int = Field(ge=0)
+    episode_index: int = Field(default=0, ge=0)
+    delete_dataset: bool = False
 
 
 class CollectStartRequest(BaseModel):
@@ -638,8 +646,10 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
         return await _rt().workflows.stop_linear_replay()
 
     @fastapi_app.post("/api/workflows/teaching/linear/delete")
-    async def teaching_linear_delete(req: LinearReplayRequest) -> dict[str, Any]:
-        return _rt().workflows.delete_linear_trajectory(name=req.name, episode=req.episode)
+    async def teaching_linear_delete(req: LinearDeleteRequest) -> dict[str, Any]:
+        return _rt().workflows.delete_linear_trajectory(
+            name=req.name, episode=req.episode, delete_group=req.delete_group
+        )
 
     @fastapi_app.post("/api/workflows/collect/start")
     async def collect_start(req: CollectStartRequest | None = None) -> dict[str, Any]:
@@ -684,7 +694,11 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
     @fastapi_app.post("/api/workflows/collect/episodes/delete")
     async def collect_episode_delete(req: CollectEpisodeDeleteRequest) -> dict[str, Any]:
         try:
-            return _rt().workflows.delete_episode(req.dataset_name, req.episode_index)
+            return _rt().workflows.delete_episode(
+                req.dataset_name,
+                req.episode_index,
+                delete_dataset=req.delete_dataset,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
         except FileNotFoundError as exc:

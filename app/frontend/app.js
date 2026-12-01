@@ -1477,16 +1477,47 @@ async function refreshLinearTrajectories() {
   const tbody = $("linear-traj-tbody");
   if (!res.ok) return;
   const items = res.data.trajectories || [];
+  if (!state.collapsedLinearGroups) state.collapsedLinearGroups = new Set();
+
+  // Group trajectories by name (preserving newest-group-first order from backend)
+  const groups = new Map();
+  for (const t of items) {
+    const key = String(t.name || "unknown");
+    if (!groups.has(key)) {
+      groups.set(key, {
+        name: key,
+        mode: t.mode || "dry_run",
+        source: t.source || "linear_teach",
+        fps: t.fps || 30,
+        latestAt: t.created_at || "",
+        totalFrames: 0,
+        items: [],
+      });
+    }
+    const g = groups.get(key);
+    g.items.push(t);
+    g.totalFrames += Number(t.frames || 0);
+    if (t.mode === "real") g.mode = "real";
+    if (t.source === "dataset") g.source = "dataset";
+    if ((t.created_at || "") > g.latestAt) g.latestAt = t.created_at || "";
+  }
+
   if (sel) {
     const prev = sel.value;
     if (!items.length) {
       sel.innerHTML = '<option value="">暂无已录制连续轨迹</option>';
     } else {
-      sel.innerHTML = items
-        .map((t) => {
-          const val = JSON.stringify({ name: t.name, episode: t.episode, fps: t.fps });
-          const tag = t.mode === "real" ? "真机" : "仿真";
-          return `<option value='${val.replace(/'/g, "&apos;")}'>[${tag}] ${t.name} (ep${t.episode} · ${t.frames}帧 @ ${t.fps}Hz)</option>`;
+      sel.innerHTML = Array.from(groups.values())
+        .map((g) => {
+          const tag = g.mode === "real" ? "真机" : "仿真";
+          const safeLabel = `[${tag}] ${g.name} (${g.items.length} 条)`.replace(/"/g, "&quot;");
+          const opts = g.items
+            .map((t) => {
+              const val = JSON.stringify({ name: t.name, episode: t.episode, fps: t.fps });
+              return `<option value='${val.replace(/'/g, "&apos;")}'>${t.name} · ep${t.episode} (${t.frames}帧 @ ${t.fps}Hz)</option>`;
+            })
+            .join("");
+          return `<optgroup label="${safeLabel}">${opts}</optgroup>`;
         })
         .join("");
       if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
@@ -1494,28 +1525,81 @@ async function refreshLinearTrajectories() {
       }
     }
   }
+
   if (tbody) {
     if (!items.length) {
       tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无已录制连续轨迹。</td></tr>';
     } else {
-      tbody.innerHTML = items
-        .map((t, idx) => {
-          const dur = t.fps ? (t.frames / t.fps).toFixed(1) : "0.0";
-          const modeLabel = t.mode === "real" ? "真机" : "仿真";
-          const safeName = String(t.name).replace(/"/g, "&quot;");
-          return `<tr>
-            <td>${idx + 1}</td>
-            <td><strong>${safeName}</strong></td>
-            <td>ep${t.episode}</td>
-            <td class="joint-values">${t.frames} 帧 / ${t.fps}Hz (${dur}s)</td>
-            <td><span class="status-tag ${t.mode === "real" ? "tag-ok" : "tag-warn"}">${modeLabel}</span></td>
-            <td>
-              <button type="button" class="btn btn-xs btn-primary btn-row-linear-replay" data-name="${safeName}" data-ep="${t.episode}" data-fps="${t.fps}">回放</button>
-              <button type="button" class="btn btn-xs btn-secondary btn-row-linear-del" data-name="${safeName}" data-ep="${t.episode}">删除</button>
+      const rowsHtml = [];
+      let rowNum = 0;
+      for (const g of groups.values()) {
+        const collapsed = state.collapsedLinearGroups.has(g.name);
+        const arrow = collapsed ? "▶" : "▼";
+        const safeGroup = g.name.replace(/"/g, "&quot;");
+        const modeLabel = g.mode === "real" ? "真机" : "仿真";
+        const modeClass = g.mode === "real" ? "tag-ok" : "tag-warn";
+        const tsText = formatShortTimestamp(g.latestAt);
+        const totalDur = g.fps ? (g.totalFrames / g.fps).toFixed(1) : "0.0";
+        rowsHtml.push(`
+          <tr class="ep-group-row" data-linear-group="${safeGroup}" title="点击展开/收起同名轨迹分组">
+            <td colspan="3">${arrow} <strong>${safeGroup}</strong> <span class="mono-meta">(${g.items.length} 条${tsText && tsText !== "-" ? ` · ${tsText}` : ""})</span></td>
+            <td class="joint-values ep-cell-nowrap">共 ${g.totalFrames} 帧 / ${g.fps}Hz (${totalDur}s)</td>
+            <td class="ep-cell-nowrap"><span class="status-tag ${modeClass}">${modeLabel}</span></td>
+            <td class="ep-cell-nowrap">
+              <button type="button" class="btn btn-xs btn-danger btn-linear-group-del" data-name="${safeGroup}" data-source="${g.source}" data-count="${g.items.length}" title="删除该分组下的全部轨迹/数据集">删除整组</button>
             </td>
-          </tr>`;
-        })
-        .join("");
+          </tr>
+        `);
+        for (const t of g.items) {
+          rowNum += 1;
+          const dur = t.fps ? (t.frames / t.fps).toFixed(1) : "0.0";
+          const safeName = String(t.name).replace(/"/g, "&quot;");
+          const epModeLabel = t.mode === "real" ? "真机" : "仿真";
+          rowsHtml.push(`
+            <tr data-linear-child="${safeName}"${collapsed ? " hidden" : ""}>
+              <td>${rowNum}</td>
+              <td class="ep-sub-indent">└ ${safeName}</td>
+              <td>ep${t.episode}</td>
+              <td class="joint-values">${t.frames} 帧 / ${t.fps}Hz (${dur}s)</td>
+              <td><span class="status-tag ${t.mode === "real" ? "tag-ok" : "tag-warn"}">${epModeLabel}</span></td>
+              <td class="ep-cell-nowrap">
+                <button type="button" class="btn btn-xs btn-primary btn-row-linear-replay" data-name="${safeName}" data-ep="${t.episode}" data-fps="${t.fps}">回放</button>
+                <button type="button" class="btn btn-xs btn-danger btn-row-linear-del" data-name="${safeName}" data-ep="${t.episode}" data-source="${t.source || "linear_teach"}">删除</button>
+              </td>
+            </tr>
+          `);
+        }
+      }
+      tbody.innerHTML = rowsHtml.join("");
+
+      tbody.querySelectorAll("tr.ep-group-row").forEach((tr) => {
+        tr.addEventListener("click", () => {
+          const grp = tr.dataset.linearGroup;
+          if (state.collapsedLinearGroups.has(grp)) state.collapsedLinearGroups.delete(grp);
+          else state.collapsedLinearGroups.add(grp);
+          refreshLinearTrajectories();
+        });
+      });
+
+      tbody.querySelectorAll(".btn-linear-group-del").forEach((b) => {
+        b.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          const name = b.dataset.name;
+          const cnt = b.dataset.count || "";
+          if (!window.confirm(`确认删除整组「${name}」（共 ${cnt} 条）？删除后不可恢复。`)) return;
+          const r = await apiFetch("/api/workflows/teaching/linear/delete", {
+            method: "POST",
+            body: JSON.stringify({ name, episode: 0, delete_group: true }),
+          });
+          if (r.ok) {
+            await Promise.all([refreshLinearTrajectories(), refreshEpisodes()]);
+            showFeedbackToast(`已删除整组轨迹「${name}」`, "info");
+          } else {
+            showAnomalyToast(r.error || "删除整组失败");
+          }
+        });
+      });
+
       tbody.querySelectorAll(".btn-row-linear-replay").forEach((b) => {
         b.addEventListener("click", async () => {
           ensureStageVisibleForAction();
@@ -1537,16 +1621,32 @@ async function refreshLinearTrajectories() {
           }
         });
       });
+
       tbody.querySelectorAll(".btn-row-linear-del").forEach((b) => {
-        b.addEventListener("click", async () => {
+        b.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
           const name = b.dataset.name;
           const episode = Number(b.dataset.ep || 0);
-          await apiFetch("/api/workflows/teaching/linear/delete", {
+          const isDs = b.dataset.source === "dataset";
+          const msg = isDs
+            ? `「${name}」为 LeRobot v3.0 Parquet 打包数据集，删除将移除整个数据集文件夹，确认删除？`
+            : `确认删除轨迹「${name} (ep${episode})」？`;
+          if (!window.confirm(msg)) return;
+          const r = await apiFetch("/api/workflows/teaching/linear/delete", {
             method: "POST",
-            body: JSON.stringify({ name, episode }),
+            body: JSON.stringify({ name, episode, delete_group: false }),
           });
-          await refreshLinearTrajectories();
-          showFeedbackToast(`已删除轨迹 ${name} (ep${episode})`, "info");
+          if (r.ok) {
+            await Promise.all([refreshLinearTrajectories(), refreshEpisodes()]);
+            showFeedbackToast(
+              r.data?.status === "deleted_dataset"
+                ? `已删除数据集「${name}」`
+                : `已删除轨迹 ${name} (ep${episode})`,
+              "info"
+            );
+          } else {
+            showAnomalyToast(r.error || "删除轨迹失败");
+          }
         });
       });
     }
@@ -1875,7 +1975,10 @@ async function refreshEpisodes() {
         <td class="ep-cell-nowrap mono-meta">${g.items[0]?.fps || 30}Hz</td>
         <td class="ep-cell-nowrap mono-meta">${formatShortTimestamp(g.latestAt)}</td>
         <td class="ep-cell-nowrap">${gSrcTag}</td>
-        <td class="ep-cell-nowrap"><button type="button" class="btn btn-xs btn-secondary btn-ds-resume" data-dataset="${g.dataset}" data-task="${(g.task || "").replace(/"/g, "&quot;")}" title="填入上方输入框，继续向同名数据集追加录制">续录</button></td>
+        <td class="ep-cell-nowrap">
+          <button type="button" class="btn btn-xs btn-secondary btn-ds-resume" data-dataset="${g.dataset}" data-task="${(g.task || "").replace(/"/g, "&quot;")}" title="填入上方输入框，继续向同名数据集追加录制">续录</button>
+          <button type="button" class="btn btn-xs btn-danger btn-ds-delete" data-dataset="${g.dataset}" data-count="${g.items.length}" title="删除整个数据集文件夹">删整组</button>
+        </td>
       </tr>
     `);
     for (const ep of g.items) {
@@ -1894,7 +1997,10 @@ async function refreshEpisodes() {
           <td class="joint-values ep-cell-nowrap">${ep.num_frames}/${ep.fps}Hz</td>
           <td class="ep-cell-nowrap mono-meta">${formatShortTimestamp(ep.created_at)}</td>
           <td class="ep-cell-nowrap">${srcTag}</td>
-          <td class="ep-cell-nowrap"><button type="button" class="btn btn-xs btn-primary btn-ep-stick-replay" data-dataset="${ep.dataset}" data-ep="${ep.episode_index}">3D 仿真</button></td>
+          <td class="ep-cell-nowrap">
+            <button type="button" class="btn btn-xs btn-primary btn-ep-stick-replay" data-dataset="${ep.dataset}" data-ep="${ep.episode_index}">仿真</button>
+            <button type="button" class="btn btn-xs btn-danger btn-ep-delete" data-dataset="${ep.dataset}" data-ep="${ep.episode_index}" data-source="${ep.source || "dry_run"}">删除</button>
+          </td>
         </tr>
       `);
     }
@@ -1920,6 +2026,28 @@ async function refreshEpisodes() {
     });
   });
 
+  tbody.querySelectorAll(".btn-ds-delete").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const dataset = btn.dataset.dataset;
+      const cnt = btn.dataset.count || "";
+      if (!window.confirm(`确认删除整个数据集「${dataset}」（共 ${cnt} 条回合）？删除后不可恢复。`)) return;
+      const r = await apiFetch("/api/workflows/collect/episodes/delete", {
+        method: "POST",
+        body: JSON.stringify({ dataset_name: dataset, episode_index: 0, delete_dataset: true }),
+      });
+      if (r.ok) {
+        if (state.selectedEpisode && state.selectedEpisode.dataset === dataset) {
+          switchInspectorToLive();
+        }
+        await Promise.all([refreshEpisodes(), refreshLinearTrajectories()]);
+        showFeedbackToast(`已删除数据集「${dataset}」`, "info");
+      } else {
+        showAnomalyToast(r.error || "删除数据集失败");
+      }
+    });
+  });
+
   tbody.querySelectorAll("tr.ep-row-clickable").forEach((tr) => {
     tr.addEventListener("click", () => {
       inspectEpisode(tr.dataset.dataset, Number(tr.dataset.ep));
@@ -1931,6 +2059,41 @@ async function refreshEpisodes() {
       ev.stopPropagation();
       inspectEpisode(btn.dataset.dataset, Number(btn.dataset.ep));
       replayEpisodeOnStick(btn.dataset.dataset, Number(btn.dataset.ep));
+    });
+  });
+
+  tbody.querySelectorAll(".btn-ep-delete").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const dataset = btn.dataset.dataset;
+      const epIdx = Number(btn.dataset.ep || 0);
+      const isReal = btn.dataset.source === "real";
+      const msg = isReal
+        ? `「${dataset}」为真机 LeRobot v3.0 Parquet 打包数据集，删除将移除整个数据集文件夹，确认删除？`
+        : `确认删除「${dataset}」的 #${epIdx} 回合？`;
+      if (!window.confirm(msg)) return;
+      const r = await apiFetch("/api/workflows/collect/episodes/delete", {
+        method: "POST",
+        body: JSON.stringify({ dataset_name: dataset, episode_index: epIdx, delete_dataset: false }),
+      });
+      if (r.ok) {
+        if (
+          state.selectedEpisode &&
+          state.selectedEpisode.dataset === dataset &&
+          (isReal || state.selectedEpisode.episodeIndex === epIdx)
+        ) {
+          switchInspectorToLive();
+        }
+        await Promise.all([refreshEpisodes(), refreshLinearTrajectories()]);
+        showFeedbackToast(
+          r.data?.status === "deleted_dataset"
+            ? `已删除数据集「${dataset}」`
+            : `已删除 ${dataset} #${epIdx}`,
+          "info"
+        );
+      } else {
+        showAnomalyToast(r.error || "删除 Episode 失败");
+      }
     });
   });
 }

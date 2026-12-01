@@ -1217,6 +1217,13 @@ class WorkflowManager:
 
     def list_linear_trajectories(self) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
+
+        def _mtime_iso(p: Path) -> str:
+            try:
+                return datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat()
+            except Exception:
+                return ""
+
         # 1. Real live-recorded linear trajectories under data/datasets/linear_teach/
         real_lin_dir = self._linear_store_dir(is_real=True)
         for f in sorted(real_lin_dir.glob("*.json")):
@@ -1231,8 +1238,10 @@ class WorkflowManager:
                         "name": name,
                         "episode": ep,
                         "mode": "real",
+                        "source": "linear_teach",
                         "fps": fps,
                         "frames": frames,
+                        "created_at": str(payload.get("created_at") or _mtime_iso(f)),
                         "path": str(f),
                         "replay_cmd": " ".join(
                             self.build_replay_cmd(dataset_name=name, episode=ep, fps=fps)
@@ -1260,6 +1269,19 @@ class WorkflowManager:
                     total_frames = int(info.get("total_frames", 0))
                 except Exception:
                     pass
+                ep_lengths: dict[int, int] = {}
+                ep_meta_dir = ds_dir / "meta" / "episodes"
+                if ep_meta_dir.is_dir():
+                    try:
+                        import pyarrow.parquet as pq
+
+                        for mf in sorted(ep_meta_dir.glob("chunk-*/file-*.parquet")):
+                            for row in pq.read_table(mf, columns=["episode_index", "length"]).to_pylist():
+                                ep_lengths[int(row.get("episode_index", 0))] = int(row.get("length", 0))
+                    except Exception:
+                        pass
+                created_at = _mtime_iso(info_p)
+                fallback_len = max(0, total_frames // max(1, total_eps)) if total_eps > 1 else total_frames
                 for ep in range(total_eps):
                     cmd = self.build_replay_cmd(dataset_name=ds_dir.name, episode=ep, fps=fps)
                     items.append(
@@ -1267,8 +1289,10 @@ class WorkflowManager:
                             "name": ds_dir.name,
                             "episode": ep,
                             "mode": "real",
+                            "source": "dataset",
                             "fps": fps,
-                            "frames": total_frames,
+                            "frames": ep_lengths.get(ep, fallback_len),
+                            "created_at": created_at,
                             "path": str(ds_dir),
                             "replay_cmd": " ".join(cmd),
                         }
@@ -1288,8 +1312,10 @@ class WorkflowManager:
                         "name": name,
                         "episode": ep,
                         "mode": "dry_run",
+                        "source": "linear_teach",
                         "fps": fps,
                         "frames": frames,
+                        "created_at": str(payload.get("created_at") or _mtime_iso(f)),
                         "path": str(f),
                         "replay_cmd": " ".join(
                             self.build_replay_cmd(dataset_name=name, episode=ep, fps=fps)
@@ -1298,6 +1324,22 @@ class WorkflowManager:
                 )
             except Exception:
                 continue
+
+        # Sort newest group first, then episode ascending within each group
+        group_latest: dict[str, str] = {}
+        for it in items:
+            nm = str(it.get("name") or "")
+            ts = str(it.get("created_at") or "")
+            if ts > group_latest.get(nm, ""):
+                group_latest[nm] = ts
+        items.sort(
+            key=lambda it: (
+                group_latest.get(str(it.get("name") or ""), ""),
+                str(it.get("name") or ""),
+                -int(it.get("episode", 0)),
+            ),
+            reverse=True,
+        )
 
         return {
             "mode": self.hardware.active_mode,
@@ -1602,14 +1644,37 @@ class WorkflowManager:
         self.log("Stopped linear replay.")
         return {"status": "stopped", "workflow": self.active_workflow}
 
-    def delete_linear_trajectory(self, *, name: str, episode: int = 0) -> dict[str, Any]:
+    def delete_linear_trajectory(
+        self, *, name: str, episode: int = 0, delete_group: bool = False
+    ) -> dict[str, Any]:
         safe_name = re.sub(r"[^a-zA-Z0-9_\-]", "_", name.strip())
         deleted = False
+        if delete_group:
+            for is_real in (True, False):
+                for p in self._linear_store_dir(is_real=is_real).glob(f"{safe_name}_ep*.json"):
+                    p.unlink(missing_ok=True)
+                    deleted = True
+            real_ds = self.config.datasets_dir / safe_name
+            if safe_name and safe_name != "linear_teach" and real_ds.is_dir():
+                shutil.rmtree(real_ds, ignore_errors=True)
+                deleted = True
+                self.log(f"[TEACH] Deleted dataset folder '{safe_name}'.")
+            return {
+                "status": "deleted_group" if deleted else "not_found",
+                "name": safe_name,
+                "episode": episode,
+            }
         for is_real in (True, False):
             p = self._linear_store_dir(is_real=is_real) / f"{safe_name}_ep{episode:04d}.json"
             if p.exists():
                 p.unlink()
                 deleted = True
+        if not deleted:
+            real_ds = self.config.datasets_dir / safe_name
+            if safe_name and safe_name != "linear_teach" and real_ds.is_dir():
+                shutil.rmtree(real_ds, ignore_errors=True)
+                self.log(f"[TEACH] Deleted real dataset folder '{safe_name}'.")
+                return {"status": "deleted_dataset", "name": safe_name, "episode": episode}
         return {"status": "deleted" if deleted else "not_found", "name": safe_name, "episode": episode}
 
     # ------------------------------------------------------------------
@@ -2802,9 +2867,30 @@ class WorkflowManager:
         # In LeRobot v3.0 multiple episodes may share file-000.mp4; pick indexed or first available
         return mp4s[episode_index] if episode_index < len(mp4s) else mp4s[0]
 
-    def delete_episode(self, dataset_name: str, episode_index: int) -> dict[str, Any]:
+    def delete_episode(
+        self, dataset_name: str, episode_index: int = 0, *, delete_dataset: bool = False
+    ) -> dict[str, Any]:
         if ".." in dataset_name or "/" in dataset_name or "\\" in dataset_name:
             raise ValueError("Invalid dataset_name.")
+        if delete_dataset:
+            deleted_any = False
+            dry_ds = self.config.dry_run_dir / "datasets" / dataset_name
+            if dry_ds.is_dir():
+                shutil.rmtree(dry_ds, ignore_errors=True)
+                deleted_any = True
+                self.log(f"[COLLECT] Deleted dry_run dataset folder {dataset_name}")
+            real_ds = self.config.datasets_dir / dataset_name
+            if dataset_name != "linear_teach" and real_ds.is_dir():
+                shutil.rmtree(real_ds, ignore_errors=True)
+                deleted_any = True
+                self.log(f"[COLLECT] Deleted real dataset folder {dataset_name}")
+            if deleted_any:
+                return {
+                    "status": "deleted_dataset",
+                    "dataset": dataset_name,
+                    "episode_index": episode_index,
+                }
+            raise FileNotFoundError(f"Dataset '{dataset_name}' not found.")
         dry_ep = (
             self.config.dry_run_dir
             / "datasets"
@@ -2814,6 +2900,9 @@ class WorkflowManager:
         )
         if dry_ep.is_file():
             dry_ep.unlink()
+            ep_dir = dry_ep.parent
+            if ep_dir.is_dir() and not any(ep_dir.glob("episode_*.json")):
+                shutil.rmtree(ep_dir.parent, ignore_errors=True)
             self.log(f"[COLLECT] Deleted dry_run episode {dataset_name} #{episode_index}")
             return {"status": "deleted", "dataset": dataset_name, "episode_index": episode_index}
         real_ds = self.config.datasets_dir / dataset_name
