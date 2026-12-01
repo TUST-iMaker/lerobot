@@ -1326,12 +1326,31 @@ function renderCollectStageBanner(wf, statusObj) {
   const banner = $("collect-stage-banner");
   const txtEl = $("collect-stage-banner-text");
   const btnNext = $("btn-collect-next");
+  const pill = $("collect-stage-pill");
   const stage = statusObj?.collect_stage || "idle";
   const stageText = statusObj?.collect_stage_text || "";
   state.collectStage = stage;
 
   if (btnNext) {
     btnNext.textContent = stage === "resetting" ? "开始下一条 (空格/→)" : "完成本条 (空格/→)";
+  }
+  if (pill) {
+    if (wf === "collect" && stage === "recording_ep") {
+      pill.textContent = "● 正在采集";
+      pill.className = "status-tag tag-danger";
+    } else if (wf === "collect" && stage === "resetting") {
+      pill.textContent = "⏸ 等待重置 / 准备";
+      pill.className = "status-tag tag-warn";
+    } else if (wf === "collect" && (stage === "saving" || stage === "preparing")) {
+      pill.textContent = stage === "saving" ? "保存中..." : "准备中...";
+      pill.className = "status-tag tag-info";
+    } else if (stage === "completed") {
+      pill.textContent = "采集完成";
+      pill.className = "status-tag tag-ok";
+    } else {
+      pill.textContent = "待机";
+      pill.className = "status-tag tag-mono";
+    }
   }
   if (!banner || !txtEl) return;
   if (wf !== "collect" && stage !== "completed") {
@@ -2338,9 +2357,11 @@ function renderVLAConfigCards() {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "_");
       const evalCmd =
-        `lerobot-record --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=so101_follower ` +
-        `--dataset.repo_id=local/eval_${ds} --dataset.single_task="${taskPrompt}" ` +
-        `--policy.path=./outputs/train/${policySlug}_${ds}/checkpoints/last/pretrained_model`;
+        `lerobot-rollout --strategy.type=base ` +
+        `--policy.path=models/checkpoints/${policySlug}_${ds}/checkpoints/last/pretrained_model ` +
+        `--robot.type=so101_follower --robot.port=COM12 --robot.id=arm101_follower_01 ` +
+        `--robot.calibration_dir=data/calibration/robots/so_follower ` +
+        `--task="${taskPrompt}" --duration=30`;
 
       return `
         <div class="card">
@@ -2542,17 +2563,16 @@ function connectTelemetryBus() {
         const colProg = $("collect-progress-text");
         if (colProg) {
           if (wf === "collect") {
-            const stTxt = msg.workflow_status.collect_stage_text
-              ? ` · ${msg.workflow_status.collect_stage_text}`
-              : "";
-            colProg.textContent = `采集中: ${msg.workflow_status.current_episode || 0}/${msg.workflow_status.target_episodes || 0} 回合 (${msg.workflow_status.current_step || 0} 帧)${stTxt}`;
+            const epF = Number(msg.workflow_status.collect_ep_frames ?? 0);
+            const totF = Number(msg.workflow_status.current_step ?? 0);
+            colProg.textContent = `第 ${msg.workflow_status.current_episode || 0}/${msg.workflow_status.target_episodes || 0} 回合 · 本条 ${epF} 帧 (总计 ${totF} 帧)`;
           } else if (
             msg.workflow_status.collect_stage === "completed" &&
             msg.workflow_status.collect_stage_text
           ) {
             colProg.textContent = msg.workflow_status.collect_stage_text;
           } else {
-            colProg.textContent = "待机（未在采集）";
+            colProg.textContent = "未在采集";
           }
         }
         const colLive = $("collect-live-actions");

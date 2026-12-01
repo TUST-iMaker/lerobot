@@ -199,6 +199,7 @@ class WorkflowManager:
         self._linear_teach_ctx: dict[str, Any] | None = None
         self._collect_stage: str = "idle"
         self._collect_stage_text: str = ""
+        self._collect_ep_frames: int = 0
         self._collect_action_ev: asyncio.Event | None = None
         self._collect_action_cmd: str | None = None
         self._dry_cal_queue: asyncio.Queue[str] | None = None
@@ -311,6 +312,7 @@ class WorkflowManager:
             "collect_active": self.active_workflow == "collect",
             "collect_stage": self._collect_stage,
             "collect_stage_text": self._collect_stage_text,
+            "collect_ep_frames": self._collect_ep_frames,
             "current_episode": self.current_episode,
             "target_episodes": self.target_episodes,
             "current_step": self.current_step,
@@ -421,7 +423,14 @@ class WorkflowManager:
                 "state": self.state,
                 "current_episode": self.current_episode,
                 "target_episodes": self.target_episodes,
-                "current_step": max(self.current_step, sim_steps),
+                "current_step": (
+                    self.current_step
+                    if self.active_workflow == "collect"
+                    else max(self.current_step, sim_steps)
+                ),
+                "collect_ep_frames": self._collect_ep_frames,
+                "collect_stage": self._collect_stage,
+                "collect_stage_text": self._collect_stage_text,
                 "waypoint_count": len(self._waypoints),
             },
             "log_tail": list(self.logs)[-25:],
@@ -1817,6 +1826,7 @@ class WorkflowManager:
                                 self._collect_action_ev.clear()
 
                             ep_frames = 0
+                            self._collect_ep_frames = 0
                             t_ep_start = time.monotonic()
                             unlimited = episode_time_s <= 0
                             while unlimited or (time.monotonic() - t_ep_start) < episode_time_s:
@@ -1853,6 +1863,7 @@ class WorkflowManager:
                                     frame[f"observation.images.{cam_name}"] = rgb
                                 await asyncio.to_thread(dataset.add_frame, frame)
                                 ep_frames += 1
+                                self._collect_ep_frames = ep_frames
                                 self.current_step += 1
                                 rem = period - (time.monotonic() - t_tick)
                                 if rem > 0.002:
@@ -2061,6 +2072,7 @@ class WorkflowManager:
                                         "action": [leader[j] for j in JOINT_NAMES],
                                     }
                                 )
+                            self._collect_ep_frames = frame_i + 1
                             self.current_step += 1
                             await asyncio.sleep(tick)
                         cmd_act = self._collect_action_cmd
@@ -2122,6 +2134,7 @@ class WorkflowManager:
             self.state = "idle"
             self._collect_stage = "idle"
             self._collect_stage_text = ""
+            self._collect_ep_frames = 0
             await self.resume_real_monitor_if_idle()
             self.log(f"Data collection stopped (saved={saved_episodes}).")
         return {
