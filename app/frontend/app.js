@@ -1379,9 +1379,9 @@ function renderCollectStageBanner(wf, statusObj) {
 function formatShortTimestamp(isoStr) {
   if (!isoStr) return "-";
   const d = new Date(isoStr);
-  if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 16);
+  if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 19);
   const pad = (n) => String(n).padStart(2, "0");
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function applyWorkflowStatus(statusObj) {

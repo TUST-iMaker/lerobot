@@ -1215,6 +1215,66 @@ class WorkflowManager:
         p.mkdir(parents=True, exist_ok=True)
         return p
 
+    def _record_episode_timestamp(self, ds_dir: Path, episode_index: int) -> None:
+        ts_path = ds_dir / "meta" / "episode_timestamps.json"
+        try:
+            data: dict[str, str] = {}
+            if ts_path.is_file():
+                raw = json.loads(ts_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    data = {str(k): str(v) for k, v in raw.items()}
+            data[str(int(episode_index))] = datetime.now(timezone.utc).isoformat()
+            ts_path.parent.mkdir(parents=True, exist_ok=True)
+            ts_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _resolve_dataset_episode_timestamps(
+        self,
+        ds_dir: Path,
+        total_eps: int,
+        fps: int,
+        ep_lengths: dict[int, int],
+        ep_file_keys: dict[int, tuple[int, int]],
+        fallback_mtime: float,
+    ) -> dict[int, str]:
+        result: dict[int, str] = {}
+        ts_path = ds_dir / "meta" / "episode_timestamps.json"
+        if ts_path.is_file():
+            try:
+                raw = json.loads(ts_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if v:
+                            result[int(k)] = str(v)
+            except Exception:
+                pass
+
+        # Group episodes lacking recorded sidecar timestamps by their (chunk_index, file_index) parquet file
+        by_file: dict[tuple[int, int], list[int]] = {}
+        for ep_idx in range(total_eps):
+            if ep_idx in result:
+                continue
+            key = ep_file_keys.get(ep_idx, (0, 0))
+            by_file.setdefault(key, []).append(ep_idx)
+
+        safe_fps = max(1, int(fps))
+        for (c_idx, f_idx), ep_list in by_file.items():
+            pq_path = ds_dir / "data" / f"chunk-{c_idx:03d}" / f"file-{f_idx:03d}.parquet"
+            try:
+                anchor_ts = pq_path.stat().st_mtime if pq_path.is_file() else fallback_mtime
+            except Exception:
+                anchor_ts = fallback_mtime
+            ep_list.sort()
+            # Anchor the last episode in the file to anchor_ts, step backwards by episode duration
+            offset_s = 0.0
+            for ep_idx in reversed(ep_list):
+                ep_ts = max(0.0, anchor_ts - offset_s)
+                result[ep_idx] = datetime.fromtimestamp(ep_ts, tz=timezone.utc).isoformat()
+                dur_s = max(1.0, float(ep_lengths.get(ep_idx, 0)) / safe_fps)
+                offset_s += dur_s
+        return result
+
     def list_linear_trajectories(self) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
 
@@ -1270,17 +1330,31 @@ class WorkflowManager:
                 except Exception:
                     pass
                 ep_lengths: dict[int, int] = {}
+                ep_file_keys: dict[int, tuple[int, int]] = {}
                 ep_meta_dir = ds_dir / "meta" / "episodes"
                 if ep_meta_dir.is_dir():
                     try:
                         import pyarrow.parquet as pq
 
                         for mf in sorted(ep_meta_dir.glob("chunk-*/file-*.parquet")):
-                            for row in pq.read_table(mf, columns=["episode_index", "length"]).to_pylist():
-                                ep_lengths[int(row.get("episode_index", 0))] = int(row.get("length", 0))
+                            tbl = pq.read_table(mf)
+                            cols = [c for c in ("episode_index", "length", "data/chunk_index", "data/file_index") if c in tbl.column_names]
+                            for row in tbl.select(cols).to_pylist():
+                                eidx = int(row.get("episode_index", 0))
+                                ep_lengths[eidx] = int(row.get("length", 0))
+                                ep_file_keys[eidx] = (
+                                    int(row.get("data/chunk_index", 0)),
+                                    int(row.get("data/file_index", 0)),
+                                )
                     except Exception:
                         pass
-                created_at = _mtime_iso(info_p)
+                try:
+                    info_mtime = info_p.stat().st_mtime
+                except Exception:
+                    info_mtime = time.time()
+                ep_timestamps = self._resolve_dataset_episode_timestamps(
+                    ds_dir, total_eps, fps, ep_lengths, ep_file_keys, info_mtime
+                )
                 fallback_len = max(0, total_frames // max(1, total_eps)) if total_eps > 1 else total_frames
                 for ep in range(total_eps):
                     cmd = self.build_replay_cmd(dataset_name=ds_dir.name, episode=ep, fps=fps)
@@ -1292,7 +1366,7 @@ class WorkflowManager:
                             "source": "dataset",
                             "fps": fps,
                             "frames": ep_lengths.get(ep, fallback_len),
-                            "created_at": created_at,
+                            "created_at": ep_timestamps.get(ep, _mtime_iso(info_p)),
                             "path": str(ds_dir),
                             "replay_cmd": " ".join(cmd),
                         }
@@ -1957,6 +2031,8 @@ class WorkflowManager:
                                     f"正在保存第 {ep_num}/{num_episodes} 条 ({ep_frames} 帧 Parquet+MP4)..."
                                 )
                                 await asyncio.to_thread(dataset.save_episode)
+                                saved_ep_idx = max(0, int(getattr(dataset, "num_episodes", ep_num)) - 1)
+                                self._record_episode_timestamp(out_dir, saved_ep_idx)
                                 if self._collect_ctx is not None:
                                     self._collect_ctx["saved_episodes"] = (
                                         int(self._collect_ctx.get("saved_episodes", 0)) + 1
@@ -2231,6 +2307,7 @@ class WorkflowManager:
                     ]
                     ep_lengths: dict[int, int] = {}
                     ep_tasks: dict[int, str] = {}
+                    ep_file_keys: dict[int, tuple[int, int]] = {}
                     ep_meta_files = sorted((ds_dir / "meta" / "episodes").glob("chunk-*/file-*.parquet"))
                     if ep_meta_files:
                         try:
@@ -2241,6 +2318,10 @@ class WorkflowManager:
                                 for row in tbl.to_pylist():
                                     eidx = int(row.get("episode_index", 0))
                                     ep_lengths[eidx] = int(row.get("length", 0))
+                                    ep_file_keys[eidx] = (
+                                        int(row.get("data/chunk_index", 0)),
+                                        int(row.get("data/file_index", 0)),
+                                    )
                                     tval = row.get("tasks")
                                     if isinstance(tval, list) and tval:
                                         ep_tasks[eidx] = str(tval[0])
@@ -2252,9 +2333,11 @@ class WorkflowManager:
                         rel_ds = str(ds_dir.relative_to(self.config.workspace_root)).replace("\\", "/")
                     except ValueError:
                         rel_ds = str(ds_dir)
-                    created_ts = datetime.fromtimestamp(
-                        info_p.stat().st_mtime, tz=timezone.utc
-                    ).isoformat()
+                    info_mtime = info_p.stat().st_mtime
+                    created_ts = datetime.fromtimestamp(info_mtime, tz=timezone.utc).isoformat()
+                    ep_timestamps = self._resolve_dataset_episode_timestamps(
+                        ds_dir, total_eps, fps, ep_lengths, ep_file_keys, info_mtime
+                    )
                     for ep_idx in range(total_eps):
                         n_frames = ep_lengths.get(
                             ep_idx, total_frames // max(1, total_eps)
@@ -2266,7 +2349,7 @@ class WorkflowManager:
                                 "task": ep_tasks.get(ep_idx, ""),
                                 "num_frames": n_frames,
                                 "fps": fps,
-                                "created_at": created_ts,
+                                "created_at": ep_timestamps.get(ep_idx, created_ts),
                                 "path": rel_ds,
                                 "source": "real",
                                 "has_video": bool(video_cams),
