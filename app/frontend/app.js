@@ -1629,9 +1629,12 @@ async function refreshLinearTrajectories() {
           const episode = Number(b.dataset.ep || 0);
           const isDs = b.dataset.source === "dataset";
           const msg = isDs
-            ? `「${name}」为 LeRobot v3.0 Parquet 打包数据集，删除将移除整个数据集文件夹，确认删除？`
+            ? `确认仅删除「${name}」的第 ep${episode} 条？（其余回合自动保留并顺延编号）`
             : `确认删除轨迹「${name} (ep${episode})」？`;
           if (!window.confirm(msg)) return;
+          const prevText = b.textContent;
+          b.disabled = true;
+          b.textContent = "删中...";
           const r = await apiFetch("/api/workflows/teaching/linear/delete", {
             method: "POST",
             body: JSON.stringify({ name, episode, delete_group: false }),
@@ -1640,11 +1643,13 @@ async function refreshLinearTrajectories() {
             await Promise.all([refreshLinearTrajectories(), refreshEpisodes()]);
             showFeedbackToast(
               r.data?.status === "deleted_dataset"
-                ? `已删除数据集「${name}」`
-                : `已删除轨迹 ${name} (ep${episode})`,
+                ? `已删除数据集「${name}」（最后一条已移除）`
+                : `已删除 ${name} (ep${episode})`,
               "info"
             );
           } else {
+            b.disabled = false;
+            b.textContent = prevText;
             showAnomalyToast(r.error || "删除轨迹失败");
           }
         });
@@ -2069,29 +2074,30 @@ async function refreshEpisodes() {
       const epIdx = Number(btn.dataset.ep || 0);
       const isReal = btn.dataset.source === "real";
       const msg = isReal
-        ? `「${dataset}」为真机 LeRobot v3.0 Parquet 打包数据集，删除将移除整个数据集文件夹，确认删除？`
+        ? `确认仅删除「${dataset}」的第 #${epIdx} 条回合？（后续回合编号自动顺延，其余回合不受影响）`
         : `确认删除「${dataset}」的 #${epIdx} 回合？`;
       if (!window.confirm(msg)) return;
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "删中...";
       const r = await apiFetch("/api/workflows/collect/episodes/delete", {
         method: "POST",
         body: JSON.stringify({ dataset_name: dataset, episode_index: epIdx, delete_dataset: false }),
       });
       if (r.ok) {
-        if (
-          state.selectedEpisode &&
-          state.selectedEpisode.dataset === dataset &&
-          (isReal || state.selectedEpisode.episodeIndex === epIdx)
-        ) {
+        if (state.selectedEpisode && state.selectedEpisode.dataset === dataset) {
           switchInspectorToLive();
         }
         await Promise.all([refreshEpisodes(), refreshLinearTrajectories()]);
         showFeedbackToast(
           r.data?.status === "deleted_dataset"
-            ? `已删除数据集「${dataset}」`
+            ? `已删除数据集「${dataset}」（最后一条已移除）`
             : `已删除 ${dataset} #${epIdx}`,
           "info"
         );
       } else {
+        btn.disabled = false;
+        btn.textContent = prevText;
         showAnomalyToast(r.error || "删除 Episode 失败");
       }
     });

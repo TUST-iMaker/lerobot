@@ -647,9 +647,17 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
 
     @fastapi_app.post("/api/workflows/teaching/linear/delete")
     async def teaching_linear_delete(req: LinearDeleteRequest) -> dict[str, Any]:
-        return _rt().workflows.delete_linear_trajectory(
-            name=req.name, episode=req.episode, delete_group=req.delete_group
-        )
+        try:
+            return await asyncio.to_thread(
+                _rt().workflows.delete_linear_trajectory,
+                name=req.name,
+                episode=req.episode,
+                delete_group=req.delete_group,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"删除轨迹失败: {exc}")
 
     @fastapi_app.post("/api/workflows/collect/start")
     async def collect_start(req: CollectStartRequest | None = None) -> dict[str, Any]:
@@ -694,7 +702,8 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
     @fastapi_app.post("/api/workflows/collect/episodes/delete")
     async def collect_episode_delete(req: CollectEpisodeDeleteRequest) -> dict[str, Any]:
         try:
-            return _rt().workflows.delete_episode(
+            return await asyncio.to_thread(
+                _rt().workflows.delete_episode,
                 req.dataset_name,
                 req.episode_index,
                 delete_dataset=req.delete_dataset,
@@ -703,6 +712,8 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc))
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"删除 Episode 失败: {exc}")
 
     @fastapi_app.get("/api/workflows/collect/video/{dataset_name}/{cam_key}/{episode_index}")
     async def collect_episode_video(

@@ -1718,6 +1718,109 @@ class WorkflowManager:
         self.log("Stopped linear replay.")
         return {"status": "stopped", "workflow": self.active_workflow}
 
+    def _delete_single_real_episode(
+        self, real_ds: Path, dataset_name: str, episode_index: int
+    ) -> dict[str, Any]:
+        info_p = real_ds / "meta" / "info.json"
+        if not info_p.is_file():
+            shutil.rmtree(real_ds, ignore_errors=True)
+            self.log(f"[COLLECT] Deleted incomplete real dataset folder {dataset_name}")
+            return {"status": "deleted_dataset", "dataset": dataset_name, "episode_index": episode_index}
+
+        info = json.loads(info_p.read_text(encoding="utf-8"))
+        total_eps = int(info.get("total_episodes", 0))
+        fps = int(info.get("fps", 30))
+        if episode_index < 0 or episode_index >= total_eps:
+            raise FileNotFoundError(
+                f"Episode {episode_index} out of range (0..{max(0, total_eps - 1)}) in '{dataset_name}'."
+            )
+        if total_eps <= 1:
+            shutil.rmtree(real_ds, ignore_errors=True)
+            self.log(f"[COLLECT] Deleted last episode (#{episode_index}) and removed dataset '{dataset_name}'.")
+            return {"status": "deleted_dataset", "dataset": dataset_name, "episode_index": episode_index}
+
+        # Snapshot existing per-episode timestamps before deletion so remaining episodes keep their times
+        ep_lengths: dict[int, int] = {}
+        ep_file_keys: dict[int, tuple[int, int]] = {}
+        ep_meta_dir = real_ds / "meta" / "episodes"
+        if ep_meta_dir.is_dir():
+            try:
+                import pyarrow.parquet as pq
+
+                for mf in sorted(ep_meta_dir.glob("chunk-*/file-*.parquet")):
+                    tbl = pq.read_table(mf)
+                    cols = [
+                        c
+                        for c in ("episode_index", "length", "data/chunk_index", "data/file_index")
+                        if c in tbl.column_names
+                    ]
+                    for row in tbl.select(cols).to_pylist():
+                        eidx = int(row.get("episode_index", 0))
+                        ep_lengths[eidx] = int(row.get("length", 0))
+                        ep_file_keys[eidx] = (
+                            int(row.get("data/chunk_index", 0)),
+                            int(row.get("data/file_index", 0)),
+                        )
+            except Exception:
+                pass
+        old_timestamps = self._resolve_dataset_episode_timestamps(
+            real_ds, total_eps, fps, ep_lengths, ep_file_keys, info_p.stat().st_mtime
+        )
+
+        import gc
+        from lerobot.datasets.dataset_tools import delete_episodes
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+        tmp_dir = real_ds.parent / f".{dataset_name}_del_tmp_{int(time.time() * 1000)}"
+        bak_dir = real_ds.parent / f".{dataset_name}_del_bak_{int(time.time() * 1000)}"
+        try:
+            src_ds = LeRobotDataset(repo_id=f"local/{dataset_name}", root=real_ds)
+            new_ds = delete_episodes(
+                src_ds,
+                episode_indices=[episode_index],
+                output_dir=tmp_dir,
+                repo_id=f"local/{dataset_name}",
+            )
+            del src_ds, new_ds
+            gc.collect()
+
+            # Write re-indexed timestamps for remaining episodes
+            reindexed_ts: dict[str, str] = {}
+            new_idx = 0
+            for old_idx in range(total_eps):
+                if old_idx == episode_index:
+                    continue
+                if old_idx in old_timestamps:
+                    reindexed_ts[str(new_idx)] = old_timestamps[old_idx]
+                new_idx += 1
+            if reindexed_ts:
+                ts_out = tmp_dir / "meta" / "episode_timestamps.json"
+                ts_out.parent.mkdir(parents=True, exist_ok=True)
+                ts_out.write_text(json.dumps(reindexed_ts, indent=2, ensure_ascii=False), encoding="utf-8")
+
+            # Atomic-style swap with backup rollback safety
+            real_ds.rename(bak_dir)
+            try:
+                tmp_dir.rename(real_ds)
+            except Exception:
+                bak_dir.rename(real_ds)
+                raise
+            shutil.rmtree(bak_dir, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+        self.log(
+            f"[COLLECT] Deleted single episode #{episode_index} from real dataset '{dataset_name}' "
+            f"({total_eps - 1} episodes remaining)."
+        )
+        return {
+            "status": "deleted",
+            "dataset": dataset_name,
+            "episode_index": episode_index,
+            "remaining_episodes": total_eps - 1,
+        }
+
     def delete_linear_trajectory(
         self, *, name: str, episode: int = 0, delete_group: bool = False
     ) -> dict[str, Any]:
@@ -1746,9 +1849,7 @@ class WorkflowManager:
         if not deleted:
             real_ds = self.config.datasets_dir / safe_name
             if safe_name and safe_name != "linear_teach" and real_ds.is_dir():
-                shutil.rmtree(real_ds, ignore_errors=True)
-                self.log(f"[TEACH] Deleted real dataset folder '{safe_name}'.")
-                return {"status": "deleted_dataset", "name": safe_name, "episode": episode}
+                return self._delete_single_real_episode(real_ds, safe_name, episode)
         return {"status": "deleted" if deleted else "not_found", "name": safe_name, "episode": episode}
 
     # ------------------------------------------------------------------
@@ -2990,12 +3091,5 @@ class WorkflowManager:
             return {"status": "deleted", "dataset": dataset_name, "episode_index": episode_index}
         real_ds = self.config.datasets_dir / dataset_name
         if real_ds.is_dir():
-            # For LeRobot v3.0 Parquet chunks, removing the dataset folder cleanly avoids corrupting episode indices
-            shutil.rmtree(real_ds, ignore_errors=True)
-            self.log(f"[COLLECT] Deleted real dataset folder {dataset_name}")
-            return {
-                "status": "deleted_dataset",
-                "dataset": dataset_name,
-                "episode_index": episode_index,
-            }
+            return self._delete_single_real_episode(real_ds, dataset_name, episode_index)
         raise FileNotFoundError(f"Episode {episode_index} not found in '{dataset_name}'.")
