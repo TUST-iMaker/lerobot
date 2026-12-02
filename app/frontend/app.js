@@ -255,6 +255,17 @@ function updateTeleopButtonsUI() {
   if (btnColStop) {
     btnColStop.disabled = !collecting;
   }
+  const evaluating = state.activeWorkflow === "eval_rollout";
+  const btnEvalStart = $("btn-eval-start");
+  const btnEvalStop = $("btn-eval-stop");
+  if (btnEvalStart) {
+    btnEvalStart.disabled = evaluating || state.estopLatched;
+    btnEvalStart.textContent = evaluating ? "验证运行中..." : "启动验证";
+  }
+  if (btnEvalStop) {
+    btnEvalStop.disabled = !evaluating;
+    btnEvalStop.className = evaluating ? "btn btn-xs btn-danger" : "btn btn-xs btn-secondary";
+  }
 }
 
 function initStructuralResizers() {
@@ -734,6 +745,8 @@ function renderReadinessState() {
 
 function updateSafetyUI(safety) {
   if (!safety) return;
+  const prevTorque = state.torqueEnabled;
+  const prevEstop = state.estopLatched;
   state.torqueEnabled = Boolean(safety.torque_enabled);
   state.estopLatched = Boolean(safety.estop_latched);
   if (safety.sync_direction !== undefined) {
@@ -770,6 +783,13 @@ function updateSafetyUI(safety) {
     btnReset.hidden = !state.estopLatched;
   }
   renderReadinessState();
+  updateTeleopButtonsUI();
+  if (
+    (prevEstop !== state.estopLatched || prevTorque !== state.torqueEnabled) &&
+    typeof refreshEvalStatus === "function"
+  ) {
+    refreshEvalStatus();
+  }
 }
 
 function updateConnectionBadge(conn) {
@@ -1410,7 +1430,13 @@ function applyWorkflowStatus(statusObj) {
   renderCollectStageBanner(wf, statusObj);
   if (Array.isArray(statusObj.logs)) renderLogs(statusObj.logs);
   if (statusObj.calibration) renderCalibrationState(statusObj.calibration);
+  if (wf === "eval_rollout" || state._wasEvalRunning) {
+    state._wasEvalRunning = wf === "eval_rollout";
+    if (typeof ensureEvalPolling === "function") ensureEvalPolling(wf === "eval_rollout");
+    if (typeof refreshEvalStatus === "function") refreshEvalStatus();
+  }
   if (wf !== "idle") scheduleCameraLoop();
+  updateTeleopButtonsUI();
   updateAllStickViews();
 }
 
@@ -2639,6 +2665,11 @@ function initTabs() {
       if (target === "plugins") {
         refreshPlugins();
       }
+      if (target === "eval") {
+        refreshEvalModels();
+        refreshEvalStatus();
+        refreshEvalRuns();
+      }
       if (target === "vla") loadVLAConfigs();
       updateAllStickViews();
       refreshStageSizes();
@@ -2845,12 +2876,19 @@ function bindActions() {
       method: "POST",
       body: JSON.stringify({ reason: "Topbar E-Stop Button" }),
     });
-    if (res.ok) updateSafetyUI(res.data);
+    if (res.ok) {
+      state.activeWorkflow = "idle";
+      updateSafetyUI(res.data);
+      if (typeof refreshEvalStatus === "function") await refreshEvalStatus();
+    }
   });
 
   $("btn-global-reset")?.addEventListener("click", async () => {
     const res = await apiFetch("/api/safety/reset", { method: "POST" });
-    if (res.ok) updateSafetyUI(res.data);
+    if (res.ok) {
+      updateSafetyUI(res.data);
+      if (typeof refreshEvalStatus === "function") await refreshEvalStatus();
+    }
   });
 
   $("btn-toggle-torque")?.addEventListener("click", async () => {
@@ -2860,6 +2898,7 @@ function bindActions() {
     });
     if (res.ok && res.data) {
       updateSafetyUI(res.data);
+      if (typeof refreshEvalStatus === "function") await refreshEvalStatus();
       if (res.data.message) {
         showFeedbackToast(res.data.message, res.data.hardware_applied || state.mode !== "real" ? "ok" : "warn");
       }
@@ -3958,6 +3997,492 @@ function bindActions() {
     state.localLogs = [];
     if ($("log-console")) $("log-console").textContent = "";
   });
+
+  bindEvalWorkbench();
+}
+
+/* ==========================================================================
+   Tab 8: Model Evaluation & Rollout Workbench
+   ========================================================================== */
+function getEvalFormPayload() {
+  return {
+    policy_path: ($("eval-policy-path")?.value || "").trim(),
+    strategy_type: $("eval-strategy")?.value || "base",
+    inference_type: $("eval-inference")?.value || "sync",
+    task: ($("eval-task")?.value || "").trim(),
+    duration: Number($("eval-duration")?.value ?? 30),
+    fps: Number($("eval-fps")?.value ?? 30),
+    device: $("eval-device")?.value || "cuda",
+    interpolation_multiplier: Number($("eval-interp")?.value ?? 1),
+    return_to_initial_position: Boolean($("eval-return-init")?.checked),
+    display_data: Boolean($("eval-display-data")?.checked),
+    robot_type: ($("eval-robot-type")?.value || "so101_follower").trim(),
+    robot_port: ($("eval-robot-port")?.value || "").trim() || null,
+    robot_id: ($("eval-robot-id")?.value || "").trim() || null,
+    calibration_dir: ($("eval-cal-dir")?.value || "").trim() || null,
+    cameras_json: ($("eval-cameras-json")?.value || "").trim() || null,
+    extra_args: ($("eval-extra-args")?.value || "").trim(),
+  };
+}
+
+function renderEvalModelMeta(model) {
+  const el = $("eval-model-meta");
+  if (!el) return;
+  if (!model) {
+    el.innerHTML = '<span class="chip">自定义路径（未匹配本地元数据）</span>';
+    return;
+  }
+  const cams = (model.cameras || []).join(", ") || "无视觉输入";
+  const ts = formatShortTimestamp(model.updated_at);
+  el.innerHTML = `
+    <span class="chip chip-ok">策略: ${String(model.policy_type || "unknown").toUpperCase()}</span>
+    <span class="chip">步数节点: ${model.checkpoint}</span>
+    ${model.dataset_repo ? `<span class="chip">训练集: ${model.dataset_repo}</span>` : ""}
+    <span class="chip">期望相机: ${cams}</span>
+    ${model.chunk_size ? `<span class="chip">chunk=${model.chunk_size} / action_steps=${model.n_action_steps ?? "-"}</span>` : ""}
+    ${ts && ts !== "-" ? `<span class="chip">保存于: ${ts}</span>` : ""}
+  `;
+}
+
+let _evalPreviewTimer = null;
+let _evalPreviewSeq = 0;
+function scheduleEvalCmdPreview() {
+  if (_evalPreviewTimer) clearTimeout(_evalPreviewTimer);
+  _evalPreviewTimer = setTimeout(refreshEvalCmdPreview, 100);
+}
+
+async function refreshEvalCmdPreview() {
+  const box = $("eval-cmd-preview");
+  if (!box) return;
+  const payload = getEvalFormPayload();
+  if (!payload.policy_path) {
+    box.textContent = "请先选择一个本地模型或输入 --policy.path 路径。";
+    return;
+  }
+  const seq = ++_evalPreviewSeq;
+  const res = await apiFetch("/api/workflows/eval/preview_cmd", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (seq !== _evalPreviewSeq) return;
+  if (res.ok && res.data?.display_cmd) {
+    box.textContent = res.data.display_cmd;
+    box.classList.remove("eval-cmd-error");
+  } else {
+    box.textContent = `参数校验提示: ${res.error || "无法生成命令"}`;
+    box.classList.add("eval-cmd-error");
+  }
+}
+
+async function refreshEvalModels() {
+  const res = await apiFetch("/api/workflows/eval/models");
+  if (!res.ok || !res.data) return;
+  const models = res.data.models || [];
+  const defaults = res.data.defaults || {};
+  state.evalModels = models;
+
+  // Populate hardware defaults once if inputs are empty or untouched
+  if (!state._evalHwInitialized) {
+    state._evalHwInitialized = true;
+    if ($("eval-robot-port") && defaults.robot_port) $("eval-robot-port").value = defaults.robot_port;
+    if ($("eval-robot-id") && defaults.robot_id) $("eval-robot-id").value = defaults.robot_id;
+    if ($("eval-cal-dir") && defaults.calibration_dir) $("eval-cal-dir").value = defaults.calibration_dir;
+    if ($("eval-cameras-json") && defaults.cameras_json) $("eval-cameras-json").value = defaults.cameras_json;
+  }
+
+  const sel = $("eval-model-select");
+  if (sel) {
+    const prev = sel.value || ($("eval-policy-path")?.value || "").trim();
+    if (!models.length) {
+      sel.innerHTML = '<option value="">未扫描到本地模型（可在右侧手填 --policy.path）</option>';
+    } else {
+      const groups = new Map();
+      for (const m of models) {
+        if (!groups.has(m.group)) groups.set(m.group, []);
+        groups.get(m.group).push(m);
+      }
+      sel.innerHTML = Array.from(groups.entries())
+        .map(([grp, list]) => {
+          const safeGrp = `${grp} (${list.length} 个节点)`.replace(/"/g, "&quot;");
+          const opts = list
+            .map((m) => {
+              const ts = formatShortTimestamp(m.updated_at);
+              const safeVal = m.path.replace(/"/g, "&quot;");
+              return `<option value="${safeVal}">[${String(m.policy_type).toUpperCase()}] ${m.checkpoint} · ${ts}</option>`;
+            })
+            .join("");
+          return `<optgroup label="${safeGrp}">${opts}</optgroup>`;
+        })
+        .join("");
+
+      if (prev && models.some((m) => m.path === prev)) {
+        sel.value = prev;
+      } else {
+        sel.value = models[0].path;
+      }
+      const chosen = models.find((m) => m.path === sel.value) || models[0];
+      if (chosen) {
+        if ($("eval-policy-path") && !$("eval-policy-path").value.trim()) {
+          $("eval-policy-path").value = chosen.path;
+        }
+        if ($("eval-task") && !$("eval-task").value.trim() && chosen.default_task) {
+          $("eval-task").value = chosen.default_task;
+        }
+        renderEvalModelMeta(chosen);
+      }
+    }
+  }
+  await refreshEvalCmdPreview();
+}
+
+function ensureEvalPolling(active) {
+  if (active) {
+    if (!state.evalPollTimer) {
+      state.evalPollTimer = setInterval(refreshEvalStatus, 700);
+    }
+  } else if (state.evalPollTimer) {
+    clearInterval(state.evalPollTimer);
+    state.evalPollTimer = null;
+  }
+}
+
+async function refreshEvalStatus() {
+  const res = await apiFetch("/api/workflows/eval/status");
+  if (!res.ok || !res.data) return;
+  const d = res.data;
+  const running = Boolean(d.running);
+  state._evalLastElapsed = Number(d.elapsed_s || 0);
+
+  const pill = $("eval-status-pill");
+  if (pill) {
+    if (d.estop_latched) {
+      pill.textContent = "急停已锁存";
+      pill.className = "status-tag tag-danger";
+    } else if (running) {
+      pill.textContent = d.mode === "real" ? "真机验证运行中" : "仿真验证运行中";
+      pill.className = "status-tag tag-ok";
+    } else if (d.status === "completed") {
+      pill.textContent = "已完成";
+      pill.className = "status-tag tag-ok";
+    } else if (d.status === "error") {
+      pill.textContent = `异常退出 (${d.returncode ?? "?"})`;
+      pill.className = "status-tag tag-danger";
+    } else if (d.status === "stopped") {
+      pill.textContent = "已停止";
+      pill.className = "status-tag tag-warn";
+    } else {
+      pill.textContent = "待机";
+      pill.className = "status-tag tag-mono";
+    }
+  }
+
+  const elapsedEl = $("eval-elapsed-text");
+  if (elapsedEl) {
+    elapsedEl.textContent = running
+      ? `已运行 ${d.elapsed_s.toFixed(1)}s · 按 ESC 或点击急停可立即断力`
+      : d.elapsed_s > 0
+      ? `上次耗时 ${d.elapsed_s.toFixed(1)}s · 按 ESC 或顶栏急停随时断力`
+      : "未运行 · 按 ESC 或顶栏急停可立即断力";
+  }
+
+  const m = d.metrics || {};
+  if ($("eval-metric-loop")) $("eval-metric-loop").textContent = `loop: ${m.loop_hz || "--"}`;
+  if ($("eval-metric-infer")) $("eval-metric-infer").textContent = `infer: ${m.infer_ms || "--"}`;
+  if ($("eval-metric-gpu")) $("eval-metric-gpu").textContent = `GPU: ${m.gpu_mem || "--"}`;
+
+  const logBox = $("eval-log-output");
+  if (logBox && Array.isArray(d.logs) && d.logs.length > 0) {
+    const text = d.logs.join("\n");
+    if (logBox.textContent !== text) {
+      logBox.textContent = text;
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+  }
+
+  ensureEvalPolling(running);
+  updateTeleopButtonsUI();
+}
+
+async function refreshEvalRuns() {
+  const res = await apiFetch("/api/workflows/eval/runs");
+  const tbody = $("eval-runs-tbody");
+  if (!res.ok || !tbody) return;
+  const runs = res.data.runs || [];
+  state.evalRuns = runs;
+  if (!runs.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无实验记录，验证后点击上方按钮快速打分对比。</td></tr>';
+    return;
+  }
+  const outcomeMap = {
+    success: { label: "成功", cls: "tag-ok" },
+    partial: { label: "部分", cls: "tag-warn" },
+    fail: { label: "失败", cls: "tag-danger" },
+  };
+  tbody.innerHTML = runs
+    .map((r) => {
+      const om = outcomeMap[r.outcome] || { label: r.outcome, cls: "tag-mono" };
+      const parts = String(r.policy_path || "").split("/");
+      const shortModel =
+        parts.length >= 4 && parts[parts.length - 1] === "pretrained_model"
+          ? `${parts[parts.length - 4]}/${parts[parts.length - 2]}`
+          : String(r.policy_path || "-").slice(-34);
+      const extraHint = r.params?.extra_args ? ` · ${r.params.extra_args}` : "";
+      const noteText = (r.note || "-").replace(/</g, "&lt;");
+      return `<tr>
+        <td class="ep-cell-nowrap mono-meta">${formatShortTimestamp(r.created_at)}</td>
+        <td title="${String(r.policy_path || "").replace(/"/g, "&quot;")}${extraHint.replace(/"/g, "&quot;")}"><strong>${shortModel}</strong></td>
+        <td class="ep-cell-nowrap"><span class="status-tag ${om.cls}">${om.label}</span></td>
+        <td class="ep-cell-task" title="${noteText}">${noteText}</td>
+        <td class="ep-cell-nowrap">
+          <button type="button" class="btn btn-xs btn-secondary btn-eval-reuse" data-id="${r.id}">复用</button>
+          <button type="button" class="btn btn-xs btn-danger btn-eval-run-del" data-id="${r.id}">删除</button>
+        </td>
+      </tr>`;
+    })
+    .join("");
+
+  tbody.querySelectorAll(".btn-eval-reuse").forEach((b) => {
+    b.addEventListener("click", () => {
+      const rec = (state.evalRuns || []).find((x) => x.id === b.dataset.id);
+      if (!rec) return;
+      const p = rec.params || {};
+      if ($("eval-policy-path")) $("eval-policy-path").value = rec.policy_path || p.policy_path || "";
+      if ($("eval-model-select") && (state.evalModels || []).some((m) => m.path === rec.policy_path)) {
+        $("eval-model-select").value = rec.policy_path;
+        renderEvalModelMeta((state.evalModels || []).find((m) => m.path === rec.policy_path));
+      }
+      if (p.task !== undefined && $("eval-task")) $("eval-task").value = p.task;
+      if (p.strategy_type && $("eval-strategy")) $("eval-strategy").value = p.strategy_type;
+      if (p.inference_type && $("eval-inference")) $("eval-inference").value = p.inference_type;
+      if (p.duration !== undefined && $("eval-duration")) $("eval-duration").value = String(p.duration);
+      if (p.fps !== undefined && $("eval-fps")) $("eval-fps").value = String(p.fps);
+      if (p.device && $("eval-device")) $("eval-device").value = p.device;
+      if (p.interpolation_multiplier !== undefined && $("eval-interp")) {
+        $("eval-interp").value = String(p.interpolation_multiplier);
+      }
+      if (p.return_to_initial_position !== undefined && $("eval-return-init")) {
+        $("eval-return-init").checked = Boolean(p.return_to_initial_position);
+      }
+      if (p.display_data !== undefined && $("eval-display-data")) {
+        $("eval-display-data").checked = Boolean(p.display_data);
+      }
+      if (p.extra_args !== undefined && $("eval-extra-args")) $("eval-extra-args").value = p.extra_args;
+      refreshEvalCmdPreview();
+      showFeedbackToast("已将历史实验参数回填到表单", "ok");
+    });
+  });
+
+  tbody.querySelectorAll(".btn-eval-run-del").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const r = await apiFetch("/api/workflows/eval/runs/delete", {
+        method: "POST",
+        body: JSON.stringify({ id: b.dataset.id }),
+      });
+      if (r.ok) {
+        await refreshEvalRuns();
+        showFeedbackToast("已删除实验记录", "info");
+      }
+    });
+  });
+}
+
+function bindEvalWorkbench() {
+  $("eval-model-select")?.addEventListener("change", (ev) => {
+    const val = ev.target.value;
+    if (val && $("eval-policy-path")) {
+      $("eval-policy-path").value = val;
+    }
+    const found = (state.evalModels || []).find((m) => m.path === val);
+    renderEvalModelMeta(found);
+    if (found?.default_task && $("eval-task")) {
+      $("eval-task").value = found.default_task;
+    }
+    scheduleEvalCmdPreview();
+  });
+
+  [
+    "eval-policy-path",
+    "eval-task",
+    "eval-strategy",
+    "eval-inference",
+    "eval-duration",
+    "eval-fps",
+    "eval-device",
+    "eval-interp",
+    "eval-return-init",
+    "eval-display-data",
+    "eval-extra-args",
+    "eval-robot-port",
+    "eval-robot-id",
+    "eval-cal-dir",
+    "eval-robot-type",
+    "eval-cameras-json",
+  ].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    const evName = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
+    el.addEventListener(evName, () => {
+      if (id === "eval-policy-path") {
+        const found = (state.evalModels || []).find((m) => m.path === el.value.trim());
+        renderEvalModelMeta(found);
+      }
+      scheduleEvalCmdPreview();
+    });
+  });
+
+  $("btn-eval-refresh-models")?.addEventListener("click", async () => {
+    await refreshEvalModels();
+    showFeedbackToast("已刷新本地模型列表", "ok");
+  });
+
+  $("btn-eval-copy-cmd")?.addEventListener("click", async () => {
+    const txt = $("eval-cmd-preview")?.textContent || "";
+    if (!txt || txt.startsWith("参数校验提示")) {
+      showAnomalyToast("当前命令未就绪，请先检查参数");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(txt);
+      showFeedbackToast("已复制 lerobot-rollout 命令", "ok");
+    } catch {
+      showFeedbackToast("请手动选中命令框复制", "info");
+    }
+  });
+
+  $("btn-eval-start")?.addEventListener("click", async () => {
+    const payload = getEvalFormPayload();
+    if (!payload.policy_path) {
+      showAnomalyToast("请先选择模型或填写 --policy.path");
+      return;
+    }
+    const res = await apiFetch("/api/workflows/eval/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      state.activeWorkflow = "eval_rollout";
+      state._wasEvalRunning = true;
+      ensureEvalPolling(true);
+      await refreshEvalStatus();
+      showFeedbackToast(
+        res.data?.mode === "real"
+          ? "已释放串口与相机并启动真机模型验证"
+          : "已启动仿真模型验证 (Dry-Run)",
+        "ok"
+      );
+    } else {
+      showAnomalyToast(res.error || "启动模型验证失败");
+    }
+  });
+
+  $("btn-eval-stop")?.addEventListener("click", async () => {
+    const res = await apiFetch("/api/workflows/eval/stop", { method: "POST" });
+    if (res.ok) {
+      state.activeWorkflow = "idle";
+      await refreshEvalStatus();
+      showFeedbackToast("已停止模型验证并恢复监控", "info");
+    } else {
+      showAnomalyToast(res.error || "停止验证失败");
+    }
+  });
+
+  // In-page E-STOP button shares the exact same hardware E-STOP endpoint as the topbar red button
+  $("btn-eval-estop")?.addEventListener("click", async () => {
+    const res = await apiFetch("/api/safety/estop", {
+      method: "POST",
+      body: JSON.stringify({ reason: "Model Eval Page E-STOP" }),
+    });
+    if (res.ok) {
+      state.activeWorkflow = "idle";
+      updateSafetyUI({ estop_latched: true, torque_enabled: false });
+      await refreshEvalStatus();
+      showAnomalyToast("急停已触发：已强杀验证进程并对 6 轴舵机硬件断力！");
+    }
+  });
+
+  $("btn-eval-clear-log")?.addEventListener("click", () => {
+    if ($("eval-log-output")) $("eval-log-output").textContent = "";
+  });
+
+  const bindRecordOutcome = (btnId, outcome, label) => {
+    $(btnId)?.addEventListener("click", async () => {
+      const payload = getEvalFormPayload();
+      if (!payload.policy_path) {
+        showAnomalyToast("请先选择要记录的模型");
+        return;
+      }
+      const note = ($("eval-run-note")?.value || "").trim();
+      const res = await apiFetch("/api/workflows/eval/runs", {
+        method: "POST",
+        body: JSON.stringify({
+          policy_path: payload.policy_path,
+          outcome,
+          note,
+          duration_s: Number(state._evalLastElapsed || payload.duration || 0),
+          params: payload,
+        }),
+      });
+      if (res.ok) {
+        if ($("eval-run-note")) $("eval-run-note").value = "";
+        await refreshEvalRuns();
+        showFeedbackToast(`已记录实验结果：${label}`, "ok");
+      } else {
+        showAnomalyToast(res.error || "保存实验记录失败");
+      }
+    });
+  };
+  bindRecordOutcome("btn-eval-record-ok", "success", "成功");
+  bindRecordOutcome("btn-eval-record-partial", "partial", "部分成功");
+  bindRecordOutcome("btn-eval-record-fail", "fail", "失败");
+
+  // Horizontal split resizer for Tab 8 log vs runs cards
+  (() => {
+    const resizer = $("eval-split-resizer");
+    const wrap = $("eval-split-wrap");
+    const leftCard = $("eval-log-card");
+    const rightCard = $("eval-runs-card");
+    if (!resizer || !wrap || !leftCard || !rightCard) return;
+    let dragging = false;
+    resizer.addEventListener("pointerdown", (ev) => {
+      dragging = true;
+      resizer.classList.add("dragging");
+      resizer.setPointerCapture?.(ev.pointerId);
+      ev.preventDefault();
+    });
+    window.addEventListener("pointermove", (ev) => {
+      if (!dragging) return;
+      const rect = wrap.getBoundingClientRect();
+      if (rect.width < 400) return;
+      const pct = Math.max(30, Math.min(72, ((ev.clientX - rect.left) / rect.width) * 100));
+      leftCard.style.flex = `0 0 ${pct.toFixed(1)}%`;
+      rightCard.style.flex = "1 1 0%";
+    });
+    window.addEventListener("pointerup", () => {
+      if (!dragging) return;
+      dragging = false;
+      resizer.classList.remove("dragging");
+    });
+  })();
+
+  // Global ESC safety hotkey while eval_rollout is running
+  window.addEventListener("keydown", async (ev) => {
+    if (ev.key !== "Escape") return;
+    const modal = $("cam-lightbox-modal");
+    if (modal && !modal.hidden) return;
+    if (state.activeWorkflow === "eval_rollout") {
+      ev.preventDefault();
+      const res = await apiFetch("/api/safety/estop", {
+        method: "POST",
+        body: JSON.stringify({ reason: "Keyboard ESC E-STOP during Eval" }),
+      });
+      if (res.ok) {
+        state.activeWorkflow = "idle";
+        updateSafetyUI({ estop_latched: true, torque_enabled: false });
+        await refreshEvalStatus();
+        showAnomalyToast("快捷键 ESC 急停触发：已中止验证并切断机械臂扭矩！");
+      }
+    }
+  });
 }
 
 async function bootstrap() {
@@ -3978,6 +4503,8 @@ async function bootstrap() {
     refreshEpisodes(),
     refreshPlugins(),
     loadVLAConfigs(),
+    refreshEvalModels(),
+    refreshEvalRuns(),
   ]);
 
   if (probeRes.ok) renderHardwareProbe(probeRes.data);

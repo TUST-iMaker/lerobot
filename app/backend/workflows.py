@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import re
+import shlex
 import shutil
 import sys
 import threading
@@ -32,7 +33,17 @@ from app.backend.simulation import (
 )
 
 
-WorkflowName = Literal["idle", "calibrate", "teleop", "teaching_replay", "collect", "demo_routine"]
+WorkflowName = Literal[
+    "idle",
+    "calibrate",
+    "teleop",
+    "teaching_replay",
+    "linear_teach",
+    "linear_replay",
+    "collect",
+    "demo_routine",
+    "eval_rollout",
+]
 
 
 class WorkflowConflictError(Exception):
@@ -205,6 +216,18 @@ class WorkflowManager:
         self._dry_cal_queue: asyncio.Queue[str] | None = None
         self._cal_state: dict[str, Any] = self._empty_cal_state()
         self._waypoints: list[dict[str, Any]] = []
+        self._eval_logs: deque[str] = deque(maxlen=250)
+        self._eval_ctx: dict[str, Any] = {
+            "status": "idle",
+            "mode": "dry_run",
+            "policy_path": "",
+            "command": "",
+            "started_at": None,
+            "ended_at": None,
+            "returncode": None,
+            "metrics": {},
+            "params": {},
+        }
         self.vla_chunk: list[dict[str, Any]] = []
         self.overlay_badge: str = ""
         self.overlay_seq: int = 1
@@ -268,13 +291,22 @@ class WorkflowManager:
     async def _ensure_idle(self) -> None:
         if self.active_workflow != "idle":
             prev = self.active_workflow
+            had_proc = self._active_proc_id is not None and self.process_registry.is_running(
+                self._active_proc_id
+            )
             self._stop_active_process()
             await self._cancel_background_task()
             if prev == "collect":
                 self._flush_dry_run_episode()
                 self._collect_ctx = None
+            elif prev == "eval_rollout":
+                self._eval_ctx["status"] = "stopped"
+                self._eval_ctx["ended_at"] = time.time()
+                self._eval_logs.append("[EVAL] 已被其他工作流抢占并安全停止")
             self.active_workflow = "idle"
             self.state = "idle"
+            if had_proc:
+                await asyncio.sleep(0.15)
             self.log(f"Preempted active workflow '{prev}' to start new workflow.")
 
     def _sync_process_state(self) -> None:
@@ -2578,9 +2610,24 @@ class WorkflowManager:
     # Safety Controls, Independent Dual-Arm Sim, IK, Presets & Demo Routines
     # ------------------------------------------------------------------
     async def trigger_estop(self, reason: str = "Web Studio E-Stop") -> dict[str, Any]:
+        had_proc = self._active_proc_id is not None and self.process_registry.is_running(
+            self._active_proc_id
+        )
+        was_eval = self.active_workflow == "eval_rollout"
         self._stop_active_process()
         await self._cancel_background_task()
         self.bridge.trigger_estop(reason=reason)
+        if had_proc and self.hardware.active_mode == "real":
+            # Give Windows ~150ms to release the COM port after taskkill, then cut servo torque directly.
+            await asyncio.sleep(0.15)
+            hw_ok, hw_msg = await asyncio.to_thread(
+                self.bridge.set_torque, False, is_real_mode=True
+            )
+            self.log(f"[SAFETY] Direct hardware torque-off after subprocess E-STOP: {hw_msg} (ok={hw_ok})")
+        if was_eval:
+            self._eval_ctx["status"] = "estop"
+            self._eval_ctx["ended_at"] = time.time()
+            self._eval_logs.append(f"[E-STOP] {reason} — 已强制终止验证并切断机械臂扭矩")
         self.simulator.estop_latched = True
         self.simulator.torque_enabled = False
         self.active_workflow = "idle"
@@ -2608,11 +2655,33 @@ class WorkflowManager:
         if enabled and self.simulator.estop_latched:
             raise WorkflowConflictError("急停已锁定，请先解除急停后再使能扭矩。", code="ESTOP_LATCHED")
         is_real = self.hardware.active_mode == "real"
-        if is_real and self._active_proc_id is not None and self.process_registry.is_running(self._active_proc_id):
-            raise WorkflowConflictError(
-                f"当前正在运行 '{self.active_workflow}'（串口被占用），请先停止该任务再切换真机扭矩。",
-                code="WORKFLOW_BUSY",
-            )
+        proc_running = self._active_proc_id is not None and self.process_registry.is_running(
+            self._active_proc_id
+        )
+        if is_real and proc_running:
+            if enabled:
+                raise WorkflowConflictError(
+                    f"当前正在运行 '{self.active_workflow}'（串口被占用），请先停止该任务再使能真机扭矩。",
+                    code="WORKFLOW_BUSY",
+                )
+            # Disabling torque is a safety action: abort running rollout/replay subprocess immediately.
+            prev_wf = self.active_workflow
+            self._stop_active_process()
+            await self._cancel_background_task()
+            if prev_wf == "eval_rollout":
+                self._eval_ctx["status"] = "stopped"
+                self._eval_ctx["ended_at"] = time.time()
+                self._eval_logs.append("[SAFETY] 点击卸力 — 已中止验证并切断 6 轴扭矩")
+            self.active_workflow = "idle"
+            self.state = "idle"
+            await asyncio.sleep(0.15)
+        elif not enabled and self.active_workflow == "eval_rollout":
+            await self._cancel_background_task()
+            self._eval_ctx["status"] = "stopped"
+            self._eval_ctx["ended_at"] = time.time()
+            self._eval_logs.append("[SAFETY] 点击卸力 — 已中止仿真验证")
+            self.active_workflow = "idle"
+            self.state = "idle"
         # Controller mode switch aligned with ros2_control architecture:
         # - Torque OFF while idle -> FREEDRIVE (real_to_sim: torque disabled + always-on 30Hz state monitor)
         # - Torque ON  while idle -> POSITION CONTROL (sim_to_real: zero-jump torque enable + UI drive + 30Hz monitor)
@@ -3093,3 +3162,519 @@ class WorkflowManager:
         if real_ds.is_dir():
             return self._delete_single_real_episode(real_ds, dataset_name, episode_index)
         raise FileNotFoundError(f"Episode {episode_index} not found in '{dataset_name}'.")
+
+    # ------------------------------------------------------------------
+    # Tab 8: Model Evaluation & Rollout Workbench
+    # ------------------------------------------------------------------
+    @property
+    def _eval_runs_path(self) -> Path:
+        return self.config.data_dir / "eval_runs.json"
+
+    def _read_dataset_default_task(self, dataset_root: str) -> str:
+        if not dataset_root:
+            return ""
+        p = Path(dataset_root)
+        if not p.is_absolute():
+            p = self.config.workspace_root / p
+        ep_meta_dir = p / "meta" / "episodes"
+        if ep_meta_dir.is_dir():
+            try:
+                import pyarrow.parquet as pq
+
+                for mf in sorted(ep_meta_dir.glob("chunk-*/file-*.parquet")):
+                    tbl = pq.read_table(mf, columns=["tasks"])
+                    for row in tbl.to_pylist():
+                        tval = row.get("tasks")
+                        if isinstance(tval, list) and tval:
+                            return str(tval[0])
+                        if isinstance(tval, str) and tval.strip():
+                            return tval.strip()
+            except Exception:
+                pass
+        return ""
+
+    def list_local_models(self) -> dict[str, Any]:
+        ckpt_root = self.config.workspace_root / "models" / "checkpoints"
+        models: list[dict[str, Any]] = []
+        task_cache: dict[str, str] = {}
+
+        if ckpt_root.is_dir():
+            for cfg_path in ckpt_root.rglob("pretrained_model/config.json"):
+                pm_dir = cfg_path.parent
+                try:
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                policy_type = str(cfg.get("type") or "unknown")
+                in_feats = cfg.get("input_features") or {}
+                cameras: list[str] = []
+                for fk, fv in in_feats.items():
+                    if fk.startswith("observation.images.") and isinstance(fv, dict):
+                        cname = fk.removeprefix("observation.images.")
+                        shape = fv.get("shape") or []
+                        if len(shape) == 3:
+                            cameras.append(f"{cname} ({shape[2]}x{shape[1]})")
+                        else:
+                            cameras.append(cname)
+
+                # Extract run group & step label from path: models/checkpoints/<group>/checkpoints/<step>/pretrained_model
+                try:
+                    rel_pm = str(pm_dir.relative_to(self.config.workspace_root)).replace("\\", "/")
+                    rel_parts = pm_dir.relative_to(ckpt_root).parts
+                except ValueError:
+                    rel_pm = str(pm_dir).replace("\\", "/")
+                    rel_parts = pm_dir.parts
+
+                group_name = rel_parts[0] if len(rel_parts) >= 1 else pm_dir.parent.name
+                step_label = "pretrained"
+                if len(rel_parts) >= 3 and rel_parts[-2] != "checkpoints":
+                    step_label = rel_parts[-2]
+                elif len(rel_parts) >= 2:
+                    step_label = rel_parts[-2]
+
+                dataset_repo = ""
+                dataset_root = ""
+                total_steps = 0
+                train_cfg_p = pm_dir / "train_config.json"
+                if train_cfg_p.is_file():
+                    try:
+                        tcfg = json.loads(train_cfg_p.read_text(encoding="utf-8"))
+                        ds_cfg = tcfg.get("dataset") or {}
+                        dataset_repo = str(ds_cfg.get("repo_id") or "")
+                        dataset_root = str(ds_cfg.get("root") or "")
+                        total_steps = int(tcfg.get("steps") or 0)
+                    except Exception:
+                        pass
+
+                default_task = ""
+                if dataset_root:
+                    if dataset_root not in task_cache:
+                        task_cache[dataset_root] = self._read_dataset_default_task(dataset_root)
+                    default_task = task_cache[dataset_root]
+
+                try:
+                    mtime = cfg_path.stat().st_mtime
+                    updated_at = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+                except Exception:
+                    updated_at = ""
+
+                models.append(
+                    {
+                        "id": rel_pm,
+                        "group": group_name,
+                        "checkpoint": step_label,
+                        "path": rel_pm,
+                        "policy_type": policy_type,
+                        "cameras": cameras,
+                        "chunk_size": cfg.get("chunk_size"),
+                        "n_action_steps": cfg.get("n_action_steps"),
+                        "dataset_repo": dataset_repo,
+                        "dataset_root": dataset_root,
+                        "total_steps": total_steps,
+                        "default_task": default_task,
+                        "updated_at": updated_at,
+                    }
+                )
+
+        # Sort newest group first, then checkpoint step descending within each group
+        group_latest: dict[str, str] = {}
+        for m in models:
+            g = str(m["group"])
+            ts = str(m["updated_at"])
+            if ts > group_latest.get(g, ""):
+                group_latest[g] = ts
+
+        models.sort(
+            key=lambda m: (
+                group_latest.get(str(m["group"]), ""),
+                str(m["group"]),
+                str(m["checkpoint"]),
+            ),
+            reverse=True,
+        )
+
+        cams_dict = self.build_cameras_dict()
+        cams_json = json.dumps(cams_dict, separators=(",", ":")) if cams_dict else ""
+        cal_dir = str((self.config.calibration_dir / "robots" / "so_follower")).replace("\\", "/")
+        try:
+            cal_dir = str(
+                (self.config.calibration_dir / "robots" / "so_follower").relative_to(
+                    self.config.workspace_root
+                )
+            ).replace("\\", "/")
+        except ValueError:
+            pass
+
+        return {
+            "models": models,
+            "count": len(models),
+            "defaults": {
+                "robot_type": "so101_follower",
+                "robot_port": self.config.follower_port,
+                "robot_id": self.config.follower_id,
+                "calibration_dir": cal_dir,
+                "cameras_json": cams_json,
+                "strategy_type": "base",
+                "inference_type": "sync",
+                "fps": 30,
+                "duration": 30.0,
+                "device": "cuda",
+                "interpolation_multiplier": 1,
+                "return_to_initial_position": True,
+                "display_data": False,
+            },
+        }
+
+    def build_rollout_cmd(
+        self,
+        *,
+        policy_path: str,
+        strategy_type: str = "base",
+        inference_type: str = "sync",
+        task: str = "",
+        duration: float = 30.0,
+        fps: float = 30.0,
+        device: str = "cuda",
+        interpolation_multiplier: int = 1,
+        return_to_initial_position: bool = True,
+        display_data: bool = False,
+        robot_type: str = "so101_follower",
+        robot_port: str | None = None,
+        robot_id: str | None = None,
+        calibration_dir: str | None = None,
+        cameras_json: str | None = None,
+        extra_args: str = "",
+    ) -> dict[str, Any]:
+        clean_policy = policy_path.strip()
+        if not clean_policy:
+            raise ValueError("请先选择一个本地模型或输入 --policy.path 路径。")
+        if any(ch in clean_policy for ch in (";", "|", "&", "`", "$", "\n", "\r")):
+            raise ValueError("policy_path 包含非法字符。")
+
+        f_port = (robot_port or self.config.follower_port or "COM12").strip()
+        f_id = (robot_id or self.config.follower_id or "arm101_follower_01").strip()
+        f_cal = (calibration_dir or "").strip()
+        if not f_cal:
+            f_cal = str(self.config.calibration_dir / "robots" / "so_follower")
+
+        cams_str = (cameras_json or "").strip()
+        if not cams_str:
+            cams_dict = self.build_cameras_dict()
+            if cams_dict:
+                cams_str = json.dumps(cams_dict, separators=(",", ":"))
+
+        # Validate extra_args against shell injection metacharacters
+        parsed_extra: list[str] = []
+        raw_extra = (extra_args or "").strip()
+        if raw_extra:
+            if any(ch in raw_extra for ch in (";", "|", "&", "`", "$", "\n", "\r", ">", "<")):
+                raise ValueError("附加 -- 参数中不能包含 shell 特殊字符（; | & ` $ < >）。")
+            try:
+                parsed_extra = shlex.split(raw_extra)
+            except ValueError as exc:
+                raise ValueError(f"附加参数引号解析失败: {exc}") from exc
+            for tok in parsed_extra:
+                if not tok.startswith("-"):
+                    raise ValueError(f"附加参数必须以 -- 开头，检测到非法项: '{tok}'")
+
+        rollout_exe = Path(sys.executable).parent / ("lerobot-rollout.exe" if sys.platform == "win32" else "lerobot-rollout")
+        if rollout_exe.is_file():
+            try:
+                exe_display = str(rollout_exe.relative_to(self.config.workspace_root))
+            except ValueError:
+                exe_display = str(rollout_exe)
+            argv_prefix = [str(rollout_exe)]
+        else:
+            exe_display = f"{sys.executable} -m lerobot.scripts.lerobot_rollout"
+            argv_prefix = [sys.executable, "-m", "lerobot.scripts.lerobot_rollout"]
+
+        flags: list[str] = [
+            f"--strategy.type={strategy_type}",
+            f"--inference.type={inference_type}",
+            f"--policy.path={clean_policy}",
+            f"--robot.type={robot_type}",
+            f"--robot.port={f_port}",
+            f"--robot.id={f_id}",
+            f"--robot.calibration_dir={f_cal}",
+        ]
+        if cams_str:
+            flags.append(f"--robot.cameras={cams_str}")
+        if task.strip():
+            flags.append(f"--task={task.strip()}")
+        flags.extend(
+            [
+                f"--fps={fps:g}",
+                f"--duration={duration:g}",
+                f"--device={device}",
+                f"--interpolation_multiplier={int(interpolation_multiplier)}",
+                f"--return_to_initial_position={'true' if return_to_initial_position else 'false'}",
+                f"--display_data={'true' if display_data else 'false'}",
+                "--play_sounds=false",
+            ]
+        )
+        flags.extend(parsed_extra)
+
+        argv = argv_prefix + flags
+
+        # Format readable PowerShell / shell copy-paste string
+        def _fmt_flag(fl: str) -> str:
+            if "=" in fl:
+                k, v = fl.split("=", 1)
+                if any(c in v for c in (" ", "{", "}", "'", '"')):
+                    escaped = v.replace('"', '\\"')
+                    return f'{k}="{escaped}"'
+            return fl
+
+        display_lines = [exe_display] + [f"  {_fmt_flag(fl)}" for fl in flags]
+        sep = " `\n" if sys.platform == "win32" else " \\\n"
+        display_cmd = sep.join(display_lines)
+
+        return {
+            "argv": argv,
+            "flags": flags,
+            "display_cmd": display_cmd,
+        }
+
+    def _parse_rollout_metrics(self, line: str) -> None:
+        # Example: Rollout: loop 29.5/30 Hz · over budget 1/148 · starved 0 · infer 109.0 ms (worst 109.0) · GPU 1.41/7.9 GiB
+        m_loop = re.search(r"loop\s+([\d.]+/[\d.]+\s*Hz)", line)
+        m_inf = re.search(r"infer\s+([\d.]+\s*ms)", line)
+        m_gpu = re.search(r"GPU\s+([\d.]+/[\d.]+\s*GiB)", line)
+        if m_loop or m_inf or m_gpu:
+            metrics = self._eval_ctx.setdefault("metrics", {})
+            if m_loop:
+                metrics["loop_hz"] = m_loop.group(1)
+            if m_inf:
+                metrics["infer_ms"] = m_inf.group(1)
+            if m_gpu:
+                metrics["gpu_mem"] = m_gpu.group(1)
+
+    async def start_eval_rollout(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.simulator.estop_latched:
+            raise WorkflowConflictError(
+                "急停已锁定 (E-STOP)，请先在顶栏解除急停后再启动模型验证。",
+                code="ESTOP_LATCHED",
+            )
+        built = self.build_rollout_cmd(**params)
+        await self._ensure_idle()
+
+        is_real = self.hardware.active_mode == "real"
+        self._eval_logs.clear()
+        self._eval_ctx = {
+            "status": "running",
+            "mode": "real" if is_real else "dry_run",
+            "policy_path": str(params.get("policy_path") or ""),
+            "command": built["display_cmd"],
+            "started_at": time.time(),
+            "ended_at": None,
+            "returncode": None,
+            "metrics": {},
+            "params": dict(params),
+        }
+        self._eval_logs.append(f"[EVAL] 启动模型验证 ({'真机' if is_real else '仿真 Dry-Run'}): {params.get('policy_path')}")
+
+        if is_real:
+            # Release Studio camera streams & serial port so lerobot-rollout has exclusive access.
+            self._camera_hub.release_all()
+            self.bridge.disconnect(return_to_rest=False, keep_torque=False)
+            await asyncio.sleep(0.15)
+            env = {
+                "PYTHONPATH": str(self.config.repos_dir / "lerobot" / "src"),
+                "PYTHONUNBUFFERED": "1",
+            }
+
+            def _on_eval_line(line: str) -> None:
+                self._eval_logs.append(line)
+                self._parse_rollout_metrics(line)
+                self.log(f"[EVAL] {line}")
+
+            managed = self.process_registry.spawn(
+                "eval_rollout",
+                "lerobot-rollout",
+                built["argv"],
+                cwd=self.config.workspace_root,
+                env_overrides=env,
+                on_line=_on_eval_line,
+            )
+            self._active_proc_id = "eval_rollout"
+            self.active_workflow = "eval_rollout"
+            self.state = "running"
+            self.log(f"[EVAL] Started lerobot-rollout (pid={managed.proc.pid}).")
+
+            async def _watch_eval_proc() -> None:
+                try:
+                    while self.process_registry.is_running("eval_rollout"):
+                        await asyncio.sleep(0.3)
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    rc = managed.returncode if managed.returncode is not None else managed.proc.poll()
+                    self._eval_ctx["returncode"] = rc
+                    if self._eval_ctx.get("status") == "running":
+                        self._eval_ctx["status"] = "completed" if rc == 0 else "error"
+                        self._eval_ctx["ended_at"] = time.time()
+                        self._eval_logs.append(f"[EVAL] 进程已退出 (code={rc})")
+                    if self._active_proc_id == "eval_rollout":
+                        self._active_proc_id = None
+                    if self.active_workflow == "eval_rollout":
+                        self.active_workflow = "idle"
+                        self.state = "estop" if self.simulator.estop_latched else "idle"
+                    if not self.simulator.estop_latched:
+                        await self.resume_real_monitor_if_idle()
+
+            self._task = asyncio.create_task(_watch_eval_proc())
+            return {
+                "status": "started",
+                "mode": "real",
+                "workflow": "eval_rollout",
+                "pid": managed.proc.pid,
+                "command": built["display_cmd"],
+            }
+
+        # Dry-run simulation rollout so UI & safety controls work end-to-end without hardware
+        self.active_workflow = "eval_rollout"
+        self.state = "running"
+        duration_s = float(params.get("duration") or 10.0)
+        fps = float(params.get("fps") or 30.0)
+        sim_cap = 15.0 if duration_s <= 0 else min(duration_s, 120.0)
+
+        async def _dry_eval_loop() -> None:
+            t0 = time.monotonic()
+            step = 0
+            try:
+                self._eval_logs.append(f"[DRY-RUN] Policy loaded: {params.get('policy_path')} (device={params.get('device', 'cuda')})")
+                while (time.monotonic() - t0) < sim_cap:
+                    if self.simulator.estop_latched:
+                        break
+                    t_now = time.monotonic() - t0
+                    wave = math.sin(t_now * 1.4)
+                    target = {
+                        "shoulder_pan": round(18.0 * wave, 2),
+                        "shoulder_lift": round(-20.0 + 18.0 * abs(wave), 2),
+                        "elbow_flex": round(32.0 - 12.0 * abs(wave), 2),
+                        "wrist_flex": round(-28.0 + 10.0 * wave, 2),
+                        "wrist_roll": round(15.0 * wave, 2),
+                        "gripper": 70.0 if wave > 0 else 18.0,
+                    }
+                    self.simulator.set_follower_joints(target)
+                    self._notify_motion()
+                    step += 1
+                    if step % 10 == 1:
+                        line = (
+                            f"Rollout: loop {fps:.1f}/{fps:g} Hz · over budget 0/{step * 3} · "
+                            f"starved 0 · infer 18.4 ms (worst 24.0) · GPU 1.41/7.9 GiB"
+                        )
+                        self._eval_logs.append(line)
+                        self._parse_rollout_metrics(line)
+                    await asyncio.sleep(0.1)
+                if self._eval_ctx.get("status") == "running":
+                    self._eval_ctx["status"] = "completed"
+                    self._eval_ctx["returncode"] = 0
+                    self._eval_ctx["ended_at"] = time.time()
+                    self._eval_logs.append("[DRY-RUN] 模拟验证已完成。")
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if self.active_workflow == "eval_rollout":
+                    self.active_workflow = "idle"
+                    self.state = "estop" if self.simulator.estop_latched else "idle"
+
+        self._task = asyncio.create_task(_dry_eval_loop())
+        return {
+            "status": "started",
+            "mode": "dry_run",
+            "workflow": "eval_rollout",
+            "command": built["display_cmd"],
+        }
+
+    async def stop_eval_rollout(self) -> dict[str, Any]:
+        had_proc = self._active_proc_id == "eval_rollout" and self.process_registry.is_running(
+            "eval_rollout"
+        )
+        if self._active_proc_id == "eval_rollout":
+            self.process_registry.terminate("eval_rollout")
+            self._active_proc_id = None
+        if self.active_workflow == "eval_rollout":
+            await self._cancel_background_task()
+            self.active_workflow = "idle"
+            self.state = "estop" if self.simulator.estop_latched else "idle"
+        self._eval_ctx["status"] = "stopped"
+        self._eval_ctx["ended_at"] = time.time()
+        self._eval_logs.append("[EVAL] 用户手动停止验证。")
+        self.log("[EVAL] Stopped eval_rollout.")
+        if had_proc and self.hardware.active_mode == "real" and not self.simulator.estop_latched:
+            await asyncio.sleep(0.15)
+            await self.resume_real_monitor_if_idle()
+        return {"status": "stopped", "workflow": self.active_workflow}
+
+    def get_eval_status(self) -> dict[str, Any]:
+        self._sync_process_state()
+        running = self.active_workflow == "eval_rollout"
+        started = self._eval_ctx.get("started_at")
+        ended = self._eval_ctx.get("ended_at")
+        elapsed_s = 0.0
+        if isinstance(started, (int, float)):
+            ref = time.time() if running else (ended if isinstance(ended, (int, float)) else time.time())
+            elapsed_s = round(max(0.0, ref - started), 1)
+        return {
+            "running": running,
+            "status": self._eval_ctx.get("status", "idle"),
+            "active_workflow": self.active_workflow,
+            "estop_latched": self.simulator.estop_latched,
+            "mode": self.hardware.active_mode,
+            "elapsed_s": elapsed_s,
+            "policy_path": self._eval_ctx.get("policy_path", ""),
+            "command": self._eval_ctx.get("command", ""),
+            "metrics": self._eval_ctx.get("metrics", {}),
+            "returncode": self._eval_ctx.get("returncode"),
+            "logs": list(self._eval_logs)[-120:],
+        }
+
+    def list_eval_runs(self) -> dict[str, Any]:
+        runs: list[dict[str, Any]] = []
+        if self._eval_runs_path.is_file():
+            try:
+                raw = json.loads(self._eval_runs_path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    runs = raw
+            except Exception:
+                runs = []
+        runs.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+        return {"runs": runs, "count": len(runs)}
+
+    def record_eval_run(
+        self,
+        *,
+        policy_path: str,
+        outcome: Literal["success", "partial", "fail"],
+        note: str = "",
+        duration_s: float = 0.0,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        runs = self.list_eval_runs()["runs"]
+        entry = {
+            "id": f"eval_{int(time.time() * 1000)}",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "policy_path": policy_path.strip(),
+            "outcome": outcome,
+            "note": note.strip(),
+            "duration_s": round(float(duration_s), 1),
+            "params": params or {},
+        }
+        runs.insert(0, entry)
+        self._eval_runs_path.parent.mkdir(parents=True, exist_ok=True)
+        self._eval_runs_path.write_text(
+            json.dumps(runs[:200], indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return {"status": "recorded", "run": entry, "count": len(runs)}
+
+    def delete_eval_run(self, run_id: str) -> dict[str, Any]:
+        runs = self.list_eval_runs()["runs"]
+        new_runs = [r for r in runs if str(r.get("id")) != run_id]
+        if len(new_runs) == len(runs):
+            raise FileNotFoundError(f"Eval run '{run_id}' not found.")
+        self._eval_runs_path.parent.mkdir(parents=True, exist_ok=True)
+        self._eval_runs_path.write_text(
+            json.dumps(new_runs, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return {"status": "deleted", "id": run_id, "count": len(new_runs)}

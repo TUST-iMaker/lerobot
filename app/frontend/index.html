@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Arm101 Studio — SO-ARM101 Robotics Workbench</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http%3A//www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%2318181b'/%3E%3Cpath d='M5 19h14M8 19v-4l4-6 4 3 3-5' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='9' r='1.8' fill='%23ffffff'/%3E%3Ccircle cx='19' cy='7' r='1.8' fill='%23ffffff'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=2026112305" />
+  <link rel="stylesheet" href="/static/styles.css?v=2026120201" />
 </head>
 <body>
   <div class="studio-shell" id="studio-shell">
@@ -67,6 +67,10 @@
         <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="vla" data-title="7. 模型训练" data-testid="tab-vla" title="7. 模型训练">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
           <span class="nav-label">7. 模型训练</span>
+        </button>
+        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="eval" data-title="8. 模型验证" data-testid="tab-eval" title="8. 模型验证">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span class="nav-label">8. 模型验证</span>
         </button>
       </nav>
 
@@ -845,6 +849,178 @@
             <div id="pi07-notice-card" class="card notice-amber"></div>
             <div id="vla-configs-grid" class="grid-2-compact"></div>
           </section>
+
+          <!-- 8. Model Evaluation & Rollout Workbench -->
+          <section id="panel-eval" class="tab-panel" role="tabpanel" hidden>
+            <div class="card" id="eval-config-card">
+              <div class="panel-header">
+                <div class="btn-group">
+                  <h3>模型验证与实验控制台</h3>
+                  <span id="eval-status-pill" class="status-tag tag-mono">待机</span>
+                  <span id="eval-elapsed-text" class="mono-meta">未运行 · 按 ESC 或顶栏急停可立即断力</span>
+                </div>
+                <div class="btn-group">
+                  <button type="button" class="btn btn-xs btn-secondary" id="btn-eval-refresh-models">刷新模型</button>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btn-eval-copy-cmd">复制命令</button>
+                  <button type="button" class="btn btn-xs btn-primary" data-testid="btn-eval-start" id="btn-eval-start">启动验证</button>
+                  <button type="button" class="btn btn-xs btn-secondary" data-testid="btn-eval-stop" id="btn-eval-stop" disabled>停止验证</button>
+                  <button type="button" class="btn btn-xs btn-estop" data-testid="btn-eval-estop" id="btn-eval-estop" title="立即强杀验证进程并对 6 轴舵机硬件断力 (快捷键 ESC)">急停断力</button>
+                </div>
+              </div>
+
+              <div class="eval-model-row mt-8">
+                <label class="eval-model-select-wrap">
+                  <span>本地模型 Checkpoint (自动扫描 models/checkpoints)</span>
+                  <select id="eval-model-select" data-testid="eval-model-select">
+                    <option value="">正在扫描本地模型...</option>
+                  </select>
+                </label>
+                <label class="eval-policy-path-wrap">
+                  <span>--policy.path (可手动修改为任意路径或 HF repo_id)</span>
+                  <input id="eval-policy-path" data-testid="eval-policy-path" type="text" placeholder="models/checkpoints/.../pretrained_model" />
+                </label>
+              </div>
+
+              <div id="eval-model-meta" class="eval-meta-strip">
+                <span class="chip">等待选择模型</span>
+              </div>
+
+              <div class="form-grid-4 mt-8">
+                <label style="grid-column: span 2">
+                  <span>--task (任务指令)</span>
+                  <input id="eval-task" type="text" placeholder="Pick up the red cube and place it into the tray" />
+                </label>
+                <label>
+                  <span>--strategy.type</span>
+                  <select id="eval-strategy">
+                    <option value="base" selected>base (标准闭环)</option>
+                    <option value="episodic">episodic (多回合)</option>
+                    <option value="sentry">sentry</option>
+                    <option value="highlight">highlight</option>
+                    <option value="dagger">dagger</option>
+                  </select>
+                </label>
+                <label>
+                  <span>--inference.type</span>
+                  <select id="eval-inference">
+                    <option value="sync" selected>sync (同步推理)</option>
+                    <option value="rtc">rtc (实时异步)</option>
+                    <option value="remote">remote (远程服务)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="form-grid-5 mt-8">
+                <label>
+                  <span>--duration (秒, 0=无限)</span>
+                  <input id="eval-duration" type="number" min="0" max="3600" step="1" value="30" />
+                </label>
+                <label>
+                  <span>--fps (控制频率)</span>
+                  <input id="eval-fps" type="number" min="1" max="120" step="1" value="30" />
+                </label>
+                <label>
+                  <span>--device</span>
+                  <select id="eval-device">
+                    <option value="cuda" selected>cuda</option>
+                    <option value="cpu">cpu</option>
+                  </select>
+                </label>
+                <label>
+                  <span>--interpolation_multiplier</span>
+                  <input id="eval-interp" type="number" min="1" max="8" step="1" value="1" title="动作线性插值倍率，2 可让运动更平滑" />
+                </label>
+                <div class="eval-checks-col">
+                  <label class="eval-check-inline" title="--return_to_initial_position">
+                    <input id="eval-return-init" type="checkbox" checked />
+                    <span>结束自动归位</span>
+                  </label>
+                  <label class="eval-check-inline" title="--display_data (Rerun)">
+                    <input id="eval-display-data" type="checkbox" />
+                    <span>Rerun 可视化</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="eval-extra-row mt-8">
+                <label>
+                  <span>附加 -- 参数 (透传给 lerobot-rollout，如 --policy.n_action_steps=50 --policy.temporal_ensemble_coeff=0.01)</span>
+                  <input id="eval-extra-args" data-testid="eval-extra-args" type="text" placeholder="可选，空格分隔多个 --key=value 参数" />
+                </label>
+              </div>
+
+              <details class="eval-hw-details mt-8">
+                <summary>硬件与相机参数覆写 (--robot.port / --robot.id / --robot.cameras，默认自动带入当前配置)</summary>
+                <div class="form-grid-4 mt-8">
+                  <label>
+                    <span>--robot.port</span>
+                    <input id="eval-robot-port" type="text" value="COM12" />
+                  </label>
+                  <label>
+                    <span>--robot.id</span>
+                    <input id="eval-robot-id" type="text" value="arm101_follower_01" />
+                  </label>
+                  <label>
+                    <span>--robot.calibration_dir</span>
+                    <input id="eval-cal-dir" type="text" value="data/calibration/robots/so_follower" />
+                  </label>
+                  <label>
+                    <span>--robot.type</span>
+                    <input id="eval-robot-type" type="text" value="so101_follower" />
+                  </label>
+                </div>
+                <div class="eval-extra-row mt-8">
+                  <label>
+                    <span>--robot.cameras (JSON)</span>
+                    <input id="eval-cameras-json" type="text" placeholder='{"front":{"type":"opencv","index_or_path":2,"width":640,"height":480,"fps":30}}' />
+                  </label>
+                </div>
+              </details>
+
+              <pre id="eval-cmd-preview" data-testid="eval-cmd-preview" class="code-box eval-cmd-box mt-8">请选择模型以生成 lerobot-rollout 命令...</pre>
+            </div>
+
+            <div class="collect-split-wrap" id="eval-split-wrap">
+              <div class="card flex-card" id="eval-log-card" style="flex:1 1 54%;min-width:280px">
+                <div class="panel-header">
+                  <div class="btn-group">
+                    <h3>实时验证输出</h3>
+                    <span id="eval-metric-loop" class="status-tag tag-mono">loop: --</span>
+                    <span id="eval-metric-infer" class="status-tag tag-mono">infer: --</span>
+                    <span id="eval-metric-gpu" class="status-tag tag-mono">GPU: --</span>
+                  </div>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btn-eval-clear-log">清屏</button>
+                </div>
+                <pre id="eval-log-output" data-testid="eval-log-output" class="eval-log-box">就绪：点击「启动验证」将自动释放串口与相机给 lerobot-rollout，结束后自动恢复监控。</pre>
+              </div>
+
+              <div class="split-resizer-v" id="eval-split-resizer" data-testid="eval-split-resizer" title="拖拽调整实时日志与实验记录的左右宽度"></div>
+
+              <div class="card flex-card" id="eval-runs-card" style="flex:1 1 46%;min-width:260px">
+                <div class="panel-header">
+                  <h3>实验对比记录</h3>
+                  <div class="btn-group">
+                    <button type="button" class="btn btn-xs btn-secondary" id="btn-eval-record-ok" data-testid="btn-eval-record-ok">记成功</button>
+                    <button type="button" class="btn btn-xs btn-secondary" id="btn-eval-record-partial">记部分</button>
+                    <button type="button" class="btn btn-xs btn-danger" id="btn-eval-record-fail">记失败</button>
+                  </div>
+                </div>
+                <div class="eval-note-bar">
+                  <input id="eval-run-note" type="text" placeholder="实验备注（如：放偏左2cm、n_action_steps=50 更稳）" />
+                </div>
+                <div class="table-wrap flex-table mt-8">
+                  <table>
+                    <thead>
+                      <tr><th>时间</th><th>模型 / 步数</th><th>结果</th><th>备注</th><th>操作</th></tr>
+                    </thead>
+                    <tbody id="eval-runs-tbody">
+                      <tr><td colspan="5" class="muted">暂无实验记录，验证后点击上方按钮快速打分对比。</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </section>
         </main>
       </div>
 
@@ -920,6 +1096,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=2026120104"></script>
+  <script type="module" src="/static/app.js?v=2026120201"></script>
 </body>
 </html>

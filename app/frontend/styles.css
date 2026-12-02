@@ -2444,3 +2444,133 @@ html[data-theme="dark"] .collect-stage-banner.stage-completed { color: #86EFAC; 
   padding-left: 18px !important;
   color: var(--text-secondary);
 }
+
+/* ==========================================================================
+   Tab 8: Model Evaluation & Rollout Workbench
+   ========================================================================== */
+.eval-model-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(240px, 1.2fr);
+  gap: 10px;
+}
+
+.eval-model-row label,
+.eval-extra-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.eval-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.form-grid-5 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.form-grid-5 label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.eval-checks-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  justify-content: center;
+}
+
+.eval-check-inline {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px !important;
+  color: var(--text-primary) !important;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.eval-check-inline input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+
+.eval-hw-details {
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  background: var(--bg-viewport);
+}
+
+.eval-hw-details summary {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.eval-cmd-box {
+  max-height: 92px;
+  overflow: auto;
+  margin-bottom: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.eval-log-box {
+  flex: 1;
+  min-height: 150px;
+  max-height: 360px;
+  margin: 8px 0 0 0;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-viewport);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.48;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.eval-note-bar {
+  margin-top: 6px;
+}
+
+.eval-note-bar input {
+  width: 100%;
+}
+
+.btn-primary:disabled {
+  background: var(--bg-control);
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
+  opacity: 0.85;
+}
+
+@container (max-width: 780px) {
+  .eval-model-row {
+    grid-template-columns: 1fr;
+  }
+  .form-grid-5 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
