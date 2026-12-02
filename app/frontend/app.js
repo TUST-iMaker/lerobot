@@ -4386,20 +4386,6 @@ function bindEvalWorkbench() {
     }
   });
 
-  // In-page E-STOP button shares the exact same hardware E-STOP endpoint as the topbar red button
-  $("btn-eval-estop")?.addEventListener("click", async () => {
-    const res = await apiFetch("/api/safety/estop", {
-      method: "POST",
-      body: JSON.stringify({ reason: "Model Eval Page E-STOP" }),
-    });
-    if (res.ok) {
-      state.activeWorkflow = "idle";
-      updateSafetyUI({ estop_latched: true, torque_enabled: false });
-      await refreshEvalStatus();
-      showAnomalyToast("急停已触发：已强杀验证进程并对 6 轴舵机硬件断力！");
-    }
-  });
-
   $("btn-eval-clear-log")?.addEventListener("click", () => {
     if ($("eval-log-output")) $("eval-log-output").textContent = "";
   });
