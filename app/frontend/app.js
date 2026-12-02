@@ -163,18 +163,29 @@ function syncArmControlMutexUI() {
 
   if (chk) chk.checked = linked;
   if (pill) pill.classList.toggle("active", linked);
-  if (txt) txt.textContent = linked ? "Link Leader-Follower: 开" : "Link Leader-Follower: 关";
+  if (txt) txt.textContent = linked ? "主从联动: 开" : "主从联动: 关";
   if (teleopLinkBtn) {
     teleopLinkBtn.classList.toggle("active", linked);
     teleopLinkBtn.textContent = linked ? "主从联动: 开" : "主从联动: 关";
   }
 
   // Mutual exclusion: when Link Leader-Follower is ON, lock & grey out Follower manual controls + Follower IK ring
+  const lCard = $("sim-leader-card");
   const fCard = $("sim-follower-card");
+  const lActiveBadge = $("sim-leader-active-badge");
+  const fActiveBadge = $("sim-follower-active-badge");
   const fBadge = $("sim-follower-lock-badge");
+  const fLockBanner = $("sim-follower-lock-banner");
   const fHomeBtn = $("btn-sim-follower-home");
-  if (fCard) fCard.classList.toggle("card-locked", linked);
+  if (lCard) lCard.classList.toggle("card-active-arm", linked);
+  if (fCard) {
+    fCard.classList.toggle("card-locked", linked);
+    fCard.classList.toggle("card-active-arm", !linked);
+  }
+  if (lActiveBadge) lActiveBadge.hidden = !linked;
+  if (fActiveBadge) fActiveBadge.hidden = linked;
   if (fBadge) fBadge.hidden = !linked;
+  if (fLockBanner) fLockBanner.hidden = !linked;
   if (fHomeBtn) fHomeBtn.disabled = linked;
   document.querySelectorAll("#sim-follower-sliders .joint-slider").forEach((sl) => {
     sl.disabled = linked;
@@ -182,9 +193,9 @@ function syncArmControlMutexUI() {
 
   const ikLabel = $("ik-target-arm-label");
   if (ikLabel) {
-    ikLabel.textContent = linked
-      ? "主臂末端 IK 坐标 (联动从臂, mm)"
-      : "从臂末端 IK 坐标 (独立控制, mm)";
+    ikLabel.innerHTML = linked
+      ? '主臂末端空间定位 <span class="sub-en">IK · 联动从臂 · mm</span>'
+      : '从臂末端空间定位 <span class="sub-en">IK · 独立控制 · mm</span>';
   }
 
   const authBadge = $("control-authority-badge");
@@ -743,6 +754,62 @@ function renderReadinessState() {
   }
 }
 
+function renderSyncDirectionUI(direction) {
+  const dir = direction || "off";
+  state.syncDirection = dir;
+  const sel = $("sim-sync-direction");
+  if (sel && ["off", "real_to_sim", "sim_to_real"].includes(dir)) {
+    sel.value = dir;
+  }
+  document.querySelectorAll("#sim-mode-seg .sim-seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.sync === dir);
+  });
+  const syncSt = $("sim-sync-status");
+  if (syncSt) syncSt.textContent = `同步: ${dir}`;
+  const banner = $("sim-sync-banner");
+  const txt = $("sim-sync-banner-text");
+  if (banner && txt) {
+    const isDry = state.mode !== "real";
+    if (dir === "sim_to_real") {
+      banner.className = "sim-sync-banner sync-sim-to-real";
+      txt.textContent = isDry
+        ? "电脑控真机（仿真演练态）— 连接真机后拖动滑块或红圈 IK 将直接驱动真实从臂"
+        : "电脑控真机（已上力！）— 拖动下方任意滑块、XYZ 坐标或 3D 红圈将直接驱动真实从臂";
+    } else if (dir === "real_to_sim") {
+      banner.className = "sim-sync-banner sync-real-to-sim";
+      txt.textContent = isDry
+        ? "手掰真机 → 3D（仿真演练态）— 连接真机后手掰机械臂即可实时带动 3D 画面"
+        : "手掰真机 → 3D 跟随 — 真机已卸力，手动掰动真机即可在左侧 3D 画面实时同步";
+    } else if (dir === "teleop_bidirectional") {
+      banner.className = "sim-sync-banner sync-teleop";
+      txt.textContent = "双臂遥操作联动中 — 真实主臂实时带动从臂，3D 画面双向同步";
+    } else {
+      banner.className = "sim-sync-banner sync-off";
+      txt.textContent = "纯仿真模式 — 仅驱动左侧 3D 虚拟机械臂，真实机械臂无动作";
+    }
+  }
+}
+
+function updateIkReachBadge(res) {
+  const badge = $("sim-ik-reach-badge");
+  if (!badge) return;
+  if (!res || !res.ok) {
+    badge.textContent = "超出物理工作空间";
+    badge.className = "status-tag tag-danger";
+    badge.title = res?.error || res?.data?.detail || "目标坐标不可达";
+    return;
+  }
+  if (res.data?.clamped) {
+    badge.textContent = "已达臂长边界 (自动限位)";
+    badge.className = "status-tag tag-warn";
+    badge.title = res.data.boundary_message || "目标点超出臂长，已自动限位至最近可达位置";
+  } else {
+    badge.textContent = "可达 · 实时逆解";
+    badge.className = "status-tag tag-ok";
+    badge.title = "当前末端目标在工作空间内";
+  }
+}
+
 function updateSafetyUI(safety) {
   if (!safety) return;
   const prevTorque = state.torqueEnabled;
@@ -750,9 +817,7 @@ function updateSafetyUI(safety) {
   state.torqueEnabled = Boolean(safety.torque_enabled);
   state.estopLatched = Boolean(safety.estop_latched);
   if (safety.sync_direction !== undefined) {
-    state.syncDirection = safety.sync_direction || "off";
-    const syncSt = $("sim-sync-status");
-    if (syncSt) syncSt.textContent = `同步: ${state.syncDirection}`;
+    renderSyncDirectionUI(safety.sync_direction || "off");
   }
 
   const tBadge = $("torque-badge");
@@ -1049,10 +1114,14 @@ function renderCalibrationState(cal) {
    ========================================================================== */
 function buildSlidersHtml(prefix) {
   return JOINTS.map((j) => {
+    const cnPart = (j.title || j.label).replace(/\s*\([^)]*\)\s*$/, "");
     return `
       <div class="joint-row">
         <div class="joint-row-main">
-          <span class="joint-label" title="${j.title || j.label}">${j.label}</span>
+          <span class="joint-label" title="${j.title || j.label}">
+            <span class="joint-label-cn">${cnPart}</span>
+            <span class="joint-label-en">${j.key}</span>
+          </span>
           <input
             class="joint-slider"
             type="range"
@@ -3311,20 +3380,52 @@ function bindActions() {
   });
 
   // Simulation Page Controls
-  $("btn-apply-sync-mode")?.addEventListener("click", async () => {
-    const direction = $("sim-sync-direction")?.value || "off";
+  const applySimSyncDirection = async (direction) => {
     const safety_confirmed = Boolean($("chk-sim-safety")?.checked);
+    if (direction === "sim_to_real" && !safety_confirmed) {
+      showAnomalyToast("切入「电脑控真机」前，请先勾选「桌面无障碍」安全确认！");
+      return;
+    }
     const res = await apiFetch("/api/sim/sync_mode", {
       method: "POST",
       body: JSON.stringify({ direction, safety_confirmed }),
     });
-    const el = $("sim-sync-status");
-    if (res.ok && el) {
-      el.textContent = `同步: ${res.data.direction} ${res.data.note || ""}`;
-      showFeedbackToast(`真机同步模式已切换为: ${res.data.direction}`, "ok");
-    } else if (el) {
-      el.textContent = `切换失败: ${res.data?.detail || "请检查安全确认与硬件连接"}`;
-      showFeedbackToast(res.data?.detail || "同步切换失败", "warn");
+    if (res.ok && res.data) {
+      renderSyncDirectionUI(res.data.direction);
+      const labelMap = {
+        off: "纯仿真",
+        real_to_sim: "手掰真机 → 3D",
+        sim_to_real: "电脑控真机",
+      };
+      showFeedbackToast(`同步模式已切换为：${labelMap[res.data.direction] || res.data.direction}`, "ok");
+    } else {
+      const msg = res.data?.detail || res.error || "同步切换失败";
+      if ($("sim-sync-status")) $("sim-sync-status").textContent = `切换失败: ${msg}`;
+      showFeedbackToast(msg, "warn");
+    }
+  };
+
+  $("btn-apply-sync-mode")?.addEventListener("click", async () => {
+    const direction = $("sim-sync-direction")?.value || "off";
+    await applySimSyncDirection(direction);
+  });
+
+  document.querySelectorAll("#sim-mode-seg .sim-seg-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const dir = btn.dataset.sync || "off";
+      await applySimSyncDirection(dir);
+    });
+  });
+
+  $("btn-sim-unlock-follower")?.addEventListener("click", async () => {
+    const res = await apiFetch("/api/sim/linked", {
+      method: "POST",
+      body: JSON.stringify({ linked: false }),
+    });
+    if (res.ok) {
+      state.linkedArms = false;
+      syncArmControlMutexUI();
+      showFeedbackToast("已解锁从臂，现在可独立拖动右侧从臂滑块", "ok");
     }
   });
 
@@ -3347,9 +3448,10 @@ function bindActions() {
       method: "POST",
       body: JSON.stringify({ arm: targetArm, x_mm, y_mm, z_mm, gripper }),
     });
+    updateIkReachBadge(res);
     if (res.ok && res.data) {
       updateJointGauges(res.data.leader_joints, res.data.follower_joints, true);
-      showFeedbackToast(`IK 逆解完成 (${targetArm === "leader" ? "主臂" : "从臂"})`, "ok");
+      showFeedbackToast(`空间定位完成 (${targetArm === "leader" ? "主臂" : "从臂"})`, "ok");
     } else {
       showFeedbackToast(res.error || res.data?.detail || "目标坐标超出物理工作空间", "warn");
     }
@@ -3809,6 +3911,7 @@ function bindActions() {
         method: "POST",
         body: JSON.stringify({ arm: targetArm, x_mm, y_mm, z_mm, gripper, clamp_to_workspace: true }),
       });
+      updateIkReachBadge(res);
       if (res.ok && res.data) {
         updateJointGauges(res.data.leader_joints, res.data.follower_joints, true);
         if (state.mode === "real" && res.data.real_dispatched === false && !state.torqueEnabled) {

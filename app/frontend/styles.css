@@ -2566,6 +2566,195 @@ html[data-theme="dark"] .collect-stage-banner.stage-completed { color: #86EFAC; 
   opacity: 0.85;
 }
 
+/* ==========================================================================
+   Tab 3: Clear Sync Mode Segmented Bar, Banners, Active Arm & Bilingual Labels
+   ========================================================================== */
+.sub-en {
+  font-size: 10.5px;
+  font-weight: 400;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  margin-left: 3px;
+}
+
+.sub-en-btn {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  opacity: 0.78;
+  margin-left: 2px;
+}
+
+.sim-sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sim-sync-card .sim-sync-toolbar {
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+}
+
+.sim-section-tag {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.sim-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-viewport);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  gap: 2px;
+}
+
+.sim-seg-btn {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.sim-seg-btn .seg-en {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  opacity: 0.72;
+}
+
+.sim-seg-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.sim-seg-btn.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-strong, var(--border-subtle));
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.sim-seg-btn.sim-seg-warn.active {
+  background: rgba(220, 38, 38, 0.10);
+  border-color: rgba(220, 38, 38, 0.45);
+  color: #B91C1C;
+}
+
+html[data-theme="dark"] .sim-seg-btn.sim-seg-warn.active {
+  color: #FCA5A5;
+}
+
+.sim-sync-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-viewport);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.sim-sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.sim-sync-banner.sync-real-to-sim {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: rgba(37, 99, 235, 0.35);
+  color: #1D4ED8;
+}
+
+.sim-sync-banner.sync-real-to-sim .sim-sync-dot {
+  background: #2563EB;
+}
+
+.sim-sync-banner.sync-sim-to-real {
+  background: rgba(220, 38, 38, 0.09);
+  border-color: rgba(220, 38, 38, 0.42);
+  color: #B91C1C;
+  font-weight: 600;
+}
+
+.sim-sync-banner.sync-sim-to-real .sim-sync-dot {
+  background: #DC2626;
+}
+
+.sim-sync-banner.sync-teleop {
+  background: rgba(22, 163, 74, 0.09);
+  border-color: rgba(22, 163, 74, 0.38);
+  color: #15803D;
+}
+
+.sim-sync-banner.sync-teleop .sim-sync-dot {
+  background: #16A34A;
+}
+
+html[data-theme="dark"] .sim-sync-banner.sync-real-to-sim { color: #93C5FD; }
+html[data-theme="dark"] .sim-sync-banner.sync-sim-to-real { color: #FCA5A5; }
+html[data-theme="dark"] .sim-sync-banner.sync-teleop { color: #86EFAC; }
+
+.card-active-arm {
+  border-color: rgba(37, 99, 235, 0.42) !important;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.14);
+}
+
+.sim-lock-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  background: rgba(217, 119, 6, 0.10);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  color: #92400E;
+  font-size: 11.5px;
+}
+
+html[data-theme="dark"] .sim-lock-banner {
+  color: #FCD34D;
+}
+
+.joint-label {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+
+.joint-label-cn {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.joint-label-en {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
 @container (max-width: 780px) {
   .eval-model-row {
     grid-template-columns: 1fr;
