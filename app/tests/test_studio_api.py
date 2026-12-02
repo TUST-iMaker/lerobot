@@ -1051,3 +1051,108 @@ def test_v3_safety_dual_arm_ik_sync_and_routines(
         assert len(ep_data["frames"][0]["observation.state"]) == 6
         assert len(ep_data["frames"][0]["action"]) == 6
 
+
+def test_eval_rollout_workbench_and_safety_hooks(
+    live_server: tuple[str, StudioConfig],
+) -> None:
+    base_url, _cfg = live_server
+    with httpx.Client(base_url=base_url, timeout=10.0) as client:
+        assert client.post("/api/mode", json={"mode": "dry_run"}).status_code == 200
+        assert client.post("/api/safety/reset").status_code == 200
+
+        # 1. List local models & defaults
+        m_res = client.get("/api/workflows/eval/models")
+        assert m_res.status_code == 200
+        m_data = m_res.json()
+        assert "models" in m_data and "defaults" in m_data
+
+        # 2. Preview CLI command & extra_args injection protection
+        ok_prev = client.post(
+            "/api/workflows/eval/preview_cmd",
+            json={
+                "policy_path": "models/checkpoints/act_wangzai_50k/checkpoints/050000/pretrained_model",
+                "strategy_type": "base",
+                "inference_type": "sync",
+                "task": "Pick up the red cube",
+                "duration": 20,
+                "fps": 30,
+                "device": "cuda",
+                "interpolation_multiplier": 2,
+                "extra_args": "--policy.n_action_steps=50",
+            },
+        )
+        assert ok_prev.status_code == 200
+        cmd_txt = ok_prev.json()["display_cmd"]
+        assert "--policy.n_action_steps=50" in cmd_txt
+        assert "--interpolation_multiplier=2" in cmd_txt
+
+        bad_prev = client.post(
+            "/api/workflows/eval/preview_cmd",
+            json={
+                "policy_path": "models/checkpoints/act_wangzai_50k/checkpoints/050000/pretrained_model",
+                "extra_args": "--fps=30; rm -rf /",
+            },
+        )
+        assert bad_prev.status_code == 422
+
+        # 3. Start dry-run rollout, verify running, then test E-STOP kills & latches it
+        st = client.post(
+            "/api/workflows/eval/start",
+            json={
+                "policy_path": "models/checkpoints/act_wangzai_50k/checkpoints/050000/pretrained_model",
+                "duration": 15,
+            },
+        )
+        assert st.status_code == 200
+        time.sleep(0.2)
+        ev_st = client.get("/api/workflows/eval/status").json()
+        assert ev_st["running"] is True
+        assert ev_st["active_workflow"] == "eval_rollout"
+
+        es = client.post("/api/safety/estop", json={"reason": "Test Eval E-STOP"})
+        assert es.status_code == 200
+        assert es.json()["estop_latched"] is True
+        ev_after_es = client.get("/api/workflows/eval/status").json()
+        assert ev_after_es["running"] is False
+        assert ev_after_es["status"] == "estop"
+
+        # Starting eval while E-STOP latched must be blocked (409)
+        blocked = client.post(
+            "/api/workflows/eval/start",
+            json={"policy_path": "models/checkpoints/act_wangzai_50k/checkpoints/050000/pretrained_model"},
+        )
+        assert blocked.status_code == 409
+
+        # Reset E-STOP, restart eval, verify torque-off aborts eval cleanly
+        assert client.post("/api/safety/reset").status_code == 200
+        assert (
+            client.post(
+                "/api/workflows/eval/start",
+                json={
+                    "policy_path": "models/checkpoints/act_wangzai_50k/checkpoints/050000/pretrained_model",
+                    "duration": 15,
+                },
+            ).status_code
+            == 200
+        )
+        time.sleep(0.15)
+        tq_off = client.post("/api/safety/torque", json={"enabled": False})
+        assert tq_off.status_code == 200
+        assert client.get("/api/workflows/eval/status").json()["running"] is False
+
+        # 4. Record & delete eval run
+        rec = client.post(
+            "/api/workflows/eval/runs",
+            json={
+                "policy_path": "models/checkpoints/act_wangzai_50k/checkpoints/050000/pretrained_model",
+                "outcome": "success",
+                "note": "pytest smoke run",
+                "duration_s": 12.3,
+                "params": {"extra_args": "--policy.n_action_steps=50"},
+            },
+        )
+        assert rec.status_code == 200
+        run_id = rec.json()["run"]["id"]
+        assert client.post("/api/workflows/eval/runs/delete", json={"id": run_id}).status_code == 200
+
+

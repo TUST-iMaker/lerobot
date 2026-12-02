@@ -124,6 +124,13 @@ class LinearReplayRequest(BaseModel):
     fps: int = Field(default=30, ge=10, le=60)
 
 
+class LinearDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    episode: int = Field(default=0, ge=0)
+    delete_group: bool = False
+
+
 class CollectEpisodeActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["next", "rerecord", "stop"]
@@ -132,7 +139,8 @@ class CollectEpisodeActionRequest(BaseModel):
 class CollectEpisodeDeleteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_name: str = Field(min_length=1, max_length=100)
-    episode_index: int = Field(ge=0)
+    episode_index: int = Field(default=0, ge=0)
+    delete_dataset: bool = False
 
 
 class CollectStartRequest(BaseModel):
@@ -143,7 +151,7 @@ class CollectStartRequest(BaseModel):
     task: str | None = None
     num_episodes: int = Field(default=2, ge=1, le=200)
     episode_time_s: float = Field(default=30.0, ge=0.0, le=600.0)
-    reset_time_s: float = Field(default=3.0, ge=0.0, le=120.0)
+    reset_time_s: float = Field(default=0.0, ge=0.0, le=120.0)
     fps: int = Field(default=30, ge=1, le=120)
     push_to_hub: bool = False
 
@@ -250,6 +258,40 @@ class DemoRoutineRequest(BaseModel):
 class SavePoseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target: Literal["home", "rest"]
+
+
+class EvalRolloutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    policy_path: str = Field(min_length=1, max_length=260)
+    strategy_type: Literal["base", "sentry", "highlight", "episodic", "dagger"] = "base"
+    inference_type: Literal["sync", "rtc", "remote"] = "sync"
+    task: str = Field(default="", max_length=300)
+    duration: float = Field(default=30.0, ge=0.0, le=3600.0)
+    fps: float = Field(default=30.0, ge=1.0, le=120.0)
+    device: Literal["cuda", "cpu"] = "cuda"
+    interpolation_multiplier: int = Field(default=1, ge=1, le=8)
+    return_to_initial_position: bool = True
+    display_data: bool = False
+    robot_type: str = Field(default="so101_follower", min_length=1, max_length=64)
+    robot_port: str | None = Field(default=None, max_length=64)
+    robot_id: str | None = Field(default=None, max_length=64)
+    calibration_dir: str | None = Field(default=None, max_length=240)
+    cameras_json: str | None = Field(default=None, max_length=1000)
+    extra_args: str = Field(default="", max_length=600)
+
+
+class EvalRunRecordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    policy_path: str = Field(min_length=1, max_length=260)
+    outcome: Literal["success", "partial", "fail"]
+    note: str = Field(default="", max_length=240)
+    duration_s: float = Field(default=0.0, ge=0.0, le=3600.0)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvalRunDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1, max_length=64)
 
 
 class StudioRuntime:
@@ -414,11 +456,7 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
     @fastapi_app.post("/api/hardware/config")
     async def hardware_config(req: HardwareConfigRequest) -> dict[str, Any]:
         rt = _rt()
-        if req.auto_detect:
-            serial_ports = await asyncio.to_thread(rt.hardware.probe_serial_ports)
-            cameras = await asyncio.to_thread(rt.hardware.probe_cameras)
-            rt.hardware.auto_match_devices(serial_ports, cameras, force=True)
-        else:
+        if not req.auto_detect:
             f_port = (
                 req.follower_port.strip()
                 if req.follower_port is not None
@@ -476,8 +514,25 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
             if req.wrist_camera_id is not None:
                 rt.config.wrist_camera_id = wrist_cam or "none"
 
+        await asyncio.to_thread(rt.workflows.release_cameras)
+        probe_data = await asyncio.to_thread(
+            rt.hardware.probe,
+            auto_match=bool(req.auto_detect),
+            force_match=bool(req.auto_detect),
+        )
         saved_env = rt.config.save_device_overrides(persist_env=req.persist_env)
-        probe_data = await asyncio.to_thread(rt.hardware.probe, auto_match=bool(req.auto_detect))
+        # Rebind live real_to_sim monitor when idle so newly detected/selected COM ports take effect immediately
+        if (
+            rt.hardware.active_mode == "real"
+            and rt.workflows.active_workflow == "idle"
+            and rt.workflows.bridge.direction in ("real_to_sim", "sim_to_real")
+        ):
+            await asyncio.to_thread(
+                rt.workflows.bridge.disconnect,
+                return_to_rest=False,
+                keep_torque=False,
+            )
+            await rt.workflows.resume_real_monitor_if_idle()
         probe_data["robot_profile"] = rt.config.load_robot_profile()
         probe_data["saved_env"] = saved_env
         probe_data["persisted_to_env"] = req.persist_env
@@ -625,8 +680,18 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
         return await _rt().workflows.stop_linear_replay()
 
     @fastapi_app.post("/api/workflows/teaching/linear/delete")
-    async def teaching_linear_delete(req: LinearReplayRequest) -> dict[str, Any]:
-        return _rt().workflows.delete_linear_trajectory(name=req.name, episode=req.episode)
+    async def teaching_linear_delete(req: LinearDeleteRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                _rt().workflows.delete_linear_trajectory,
+                name=req.name,
+                episode=req.episode,
+                delete_group=req.delete_group,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"删除轨迹失败: {exc}")
 
     @fastapi_app.post("/api/workflows/collect/start")
     async def collect_start(req: CollectStartRequest | None = None) -> dict[str, Any]:
@@ -671,11 +736,18 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
     @fastapi_app.post("/api/workflows/collect/episodes/delete")
     async def collect_episode_delete(req: CollectEpisodeDeleteRequest) -> dict[str, Any]:
         try:
-            return _rt().workflows.delete_episode(req.dataset_name, req.episode_index)
+            return await asyncio.to_thread(
+                _rt().workflows.delete_episode,
+                req.dataset_name,
+                req.episode_index,
+                delete_dataset=req.delete_dataset,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"删除 Episode 失败: {exc}")
 
     @fastapi_app.get("/api/workflows/collect/video/{dataset_name}/{cam_key}/{episode_index}")
     async def collect_episode_video(
@@ -783,6 +855,58 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
     @fastapi_app.post("/api/workflows/teaching/save_pose")
     async def teaching_save_pose(req: SavePoseRequest) -> dict[str, Any]:
         return _rt().workflows.save_custom_pose(req.target)
+
+    # ------------------------------------------------------------------
+    # Tab 8: Model Evaluation & Rollout Workbench
+    # ------------------------------------------------------------------
+    @fastapi_app.get("/api/workflows/eval/models")
+    async def eval_list_models() -> dict[str, Any]:
+        return await asyncio.to_thread(_rt().workflows.list_local_models)
+
+    @fastapi_app.post("/api/workflows/eval/preview_cmd")
+    async def eval_preview_cmd(req: EvalRolloutRequest) -> dict[str, Any]:
+        try:
+            return _rt().workflows.build_rollout_cmd(**req.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @fastapi_app.post("/api/workflows/eval/start")
+    async def eval_start(req: EvalRolloutRequest) -> dict[str, Any]:
+        try:
+            return await _rt().workflows.start_eval_rollout(req.model_dump())
+        except WorkflowConflictError as exc:
+            raise HTTPException(status_code=409, detail={"detail": exc.detail, "code": exc.code})
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @fastapi_app.post("/api/workflows/eval/stop")
+    async def eval_stop() -> dict[str, Any]:
+        return await _rt().workflows.stop_eval_rollout()
+
+    @fastapi_app.get("/api/workflows/eval/status")
+    async def eval_status() -> dict[str, Any]:
+        return _rt().workflows.get_eval_status()
+
+    @fastapi_app.get("/api/workflows/eval/runs")
+    async def eval_runs_list() -> dict[str, Any]:
+        return _rt().workflows.list_eval_runs()
+
+    @fastapi_app.post("/api/workflows/eval/runs")
+    async def eval_runs_record(req: EvalRunRecordRequest) -> dict[str, Any]:
+        return _rt().workflows.record_eval_run(
+            policy_path=req.policy_path,
+            outcome=req.outcome,
+            note=req.note,
+            duration_s=req.duration_s,
+            params=req.params,
+        )
+
+    @fastapi_app.post("/api/workflows/eval/runs/delete")
+    async def eval_runs_delete(req: EvalRunDeleteRequest) -> dict[str, Any]:
+        try:
+            return _rt().workflows.delete_eval_run(req.id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     # ------------------------------------------------------------------
     # Cameras

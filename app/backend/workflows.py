@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import re
+import shlex
 import shutil
 import sys
 import threading
@@ -32,7 +33,17 @@ from app.backend.simulation import (
 )
 
 
-WorkflowName = Literal["idle", "calibrate", "teleop", "teaching_replay", "collect", "demo_routine"]
+WorkflowName = Literal[
+    "idle",
+    "calibrate",
+    "teleop",
+    "teaching_replay",
+    "linear_teach",
+    "linear_replay",
+    "collect",
+    "demo_routine",
+    "eval_rollout",
+]
 
 
 class WorkflowConflictError(Exception):
@@ -199,11 +210,24 @@ class WorkflowManager:
         self._linear_teach_ctx: dict[str, Any] | None = None
         self._collect_stage: str = "idle"
         self._collect_stage_text: str = ""
+        self._collect_ep_frames: int = 0
         self._collect_action_ev: asyncio.Event | None = None
         self._collect_action_cmd: str | None = None
         self._dry_cal_queue: asyncio.Queue[str] | None = None
         self._cal_state: dict[str, Any] = self._empty_cal_state()
         self._waypoints: list[dict[str, Any]] = []
+        self._eval_logs: deque[str] = deque(maxlen=250)
+        self._eval_ctx: dict[str, Any] = {
+            "status": "idle",
+            "mode": "dry_run",
+            "policy_path": "",
+            "command": "",
+            "started_at": None,
+            "ended_at": None,
+            "returncode": None,
+            "metrics": {},
+            "params": {},
+        }
         self.vla_chunk: list[dict[str, Any]] = []
         self.overlay_badge: str = ""
         self.overlay_seq: int = 1
@@ -267,13 +291,22 @@ class WorkflowManager:
     async def _ensure_idle(self) -> None:
         if self.active_workflow != "idle":
             prev = self.active_workflow
+            had_proc = self._active_proc_id is not None and self.process_registry.is_running(
+                self._active_proc_id
+            )
             self._stop_active_process()
             await self._cancel_background_task()
             if prev == "collect":
                 self._flush_dry_run_episode()
                 self._collect_ctx = None
+            elif prev == "eval_rollout":
+                self._eval_ctx["status"] = "stopped"
+                self._eval_ctx["ended_at"] = time.time()
+                self._eval_logs.append("[EVAL] 已被其他工作流抢占并安全停止")
             self.active_workflow = "idle"
             self.state = "idle"
+            if had_proc:
+                await asyncio.sleep(0.15)
             self.log(f"Preempted active workflow '{prev}' to start new workflow.")
 
     def _sync_process_state(self) -> None:
@@ -311,6 +344,7 @@ class WorkflowManager:
             "collect_active": self.active_workflow == "collect",
             "collect_stage": self._collect_stage,
             "collect_stage_text": self._collect_stage_text,
+            "collect_ep_frames": self._collect_ep_frames,
             "current_episode": self.current_episode,
             "target_episodes": self.target_episodes,
             "current_step": self.current_step,
@@ -421,7 +455,14 @@ class WorkflowManager:
                 "state": self.state,
                 "current_episode": self.current_episode,
                 "target_episodes": self.target_episodes,
-                "current_step": max(self.current_step, sim_steps),
+                "current_step": (
+                    self.current_step
+                    if self.active_workflow == "collect"
+                    else max(self.current_step, sim_steps)
+                ),
+                "collect_ep_frames": self._collect_ep_frames,
+                "collect_stage": self._collect_stage,
+                "collect_stage_text": self._collect_stage_text,
                 "waypoint_count": len(self._waypoints),
             },
             "log_tail": list(self.logs)[-25:],
@@ -1206,8 +1247,75 @@ class WorkflowManager:
         p.mkdir(parents=True, exist_ok=True)
         return p
 
+    def _record_episode_timestamp(self, ds_dir: Path, episode_index: int) -> None:
+        ts_path = ds_dir / "meta" / "episode_timestamps.json"
+        try:
+            data: dict[str, str] = {}
+            if ts_path.is_file():
+                raw = json.loads(ts_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    data = {str(k): str(v) for k, v in raw.items()}
+            data[str(int(episode_index))] = datetime.now(timezone.utc).isoformat()
+            ts_path.parent.mkdir(parents=True, exist_ok=True)
+            ts_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _resolve_dataset_episode_timestamps(
+        self,
+        ds_dir: Path,
+        total_eps: int,
+        fps: int,
+        ep_lengths: dict[int, int],
+        ep_file_keys: dict[int, tuple[int, int]],
+        fallback_mtime: float,
+    ) -> dict[int, str]:
+        result: dict[int, str] = {}
+        ts_path = ds_dir / "meta" / "episode_timestamps.json"
+        if ts_path.is_file():
+            try:
+                raw = json.loads(ts_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if v:
+                            result[int(k)] = str(v)
+            except Exception:
+                pass
+
+        # Group episodes lacking recorded sidecar timestamps by their (chunk_index, file_index) parquet file
+        by_file: dict[tuple[int, int], list[int]] = {}
+        for ep_idx in range(total_eps):
+            if ep_idx in result:
+                continue
+            key = ep_file_keys.get(ep_idx, (0, 0))
+            by_file.setdefault(key, []).append(ep_idx)
+
+        safe_fps = max(1, int(fps))
+        for (c_idx, f_idx), ep_list in by_file.items():
+            pq_path = ds_dir / "data" / f"chunk-{c_idx:03d}" / f"file-{f_idx:03d}.parquet"
+            try:
+                anchor_ts = pq_path.stat().st_mtime if pq_path.is_file() else fallback_mtime
+            except Exception:
+                anchor_ts = fallback_mtime
+            ep_list.sort()
+            # Anchor the last episode in the file to anchor_ts, step backwards by episode duration
+            offset_s = 0.0
+            for ep_idx in reversed(ep_list):
+                ep_ts = max(0.0, anchor_ts - offset_s)
+                result[ep_idx] = datetime.fromtimestamp(ep_ts, tz=timezone.utc).isoformat()
+                dur_s = max(1.0, float(ep_lengths.get(ep_idx, 0)) / safe_fps)
+                offset_s += dur_s
+        return result
+
     def list_linear_trajectories(self) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
+
+        def _mtime_iso(p: Path) -> str:
+            try:
+                return datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat()
+            except Exception:
+                return ""
+
         # 1. Real live-recorded linear trajectories under data/datasets/linear_teach/
         real_lin_dir = self._linear_store_dir(is_real=True)
         for f in sorted(real_lin_dir.glob("*.json")):
@@ -1222,8 +1330,10 @@ class WorkflowManager:
                         "name": name,
                         "episode": ep,
                         "mode": "real",
+                        "source": "linear_teach",
                         "fps": fps,
                         "frames": frames,
+                        "created_at": str(payload.get("created_at") or _mtime_iso(f)),
                         "path": str(f),
                         "replay_cmd": " ".join(
                             self.build_replay_cmd(dataset_name=name, episode=ep, fps=fps)
@@ -1251,6 +1361,33 @@ class WorkflowManager:
                     total_frames = int(info.get("total_frames", 0))
                 except Exception:
                     pass
+                ep_lengths: dict[int, int] = {}
+                ep_file_keys: dict[int, tuple[int, int]] = {}
+                ep_meta_dir = ds_dir / "meta" / "episodes"
+                if ep_meta_dir.is_dir():
+                    try:
+                        import pyarrow.parquet as pq
+
+                        for mf in sorted(ep_meta_dir.glob("chunk-*/file-*.parquet")):
+                            tbl = pq.read_table(mf)
+                            cols = [c for c in ("episode_index", "length", "data/chunk_index", "data/file_index") if c in tbl.column_names]
+                            for row in tbl.select(cols).to_pylist():
+                                eidx = int(row.get("episode_index", 0))
+                                ep_lengths[eidx] = int(row.get("length", 0))
+                                ep_file_keys[eidx] = (
+                                    int(row.get("data/chunk_index", 0)),
+                                    int(row.get("data/file_index", 0)),
+                                )
+                    except Exception:
+                        pass
+                try:
+                    info_mtime = info_p.stat().st_mtime
+                except Exception:
+                    info_mtime = time.time()
+                ep_timestamps = self._resolve_dataset_episode_timestamps(
+                    ds_dir, total_eps, fps, ep_lengths, ep_file_keys, info_mtime
+                )
+                fallback_len = max(0, total_frames // max(1, total_eps)) if total_eps > 1 else total_frames
                 for ep in range(total_eps):
                     cmd = self.build_replay_cmd(dataset_name=ds_dir.name, episode=ep, fps=fps)
                     items.append(
@@ -1258,8 +1395,10 @@ class WorkflowManager:
                             "name": ds_dir.name,
                             "episode": ep,
                             "mode": "real",
+                            "source": "dataset",
                             "fps": fps,
-                            "frames": total_frames,
+                            "frames": ep_lengths.get(ep, fallback_len),
+                            "created_at": ep_timestamps.get(ep, _mtime_iso(info_p)),
                             "path": str(ds_dir),
                             "replay_cmd": " ".join(cmd),
                         }
@@ -1279,8 +1418,10 @@ class WorkflowManager:
                         "name": name,
                         "episode": ep,
                         "mode": "dry_run",
+                        "source": "linear_teach",
                         "fps": fps,
                         "frames": frames,
+                        "created_at": str(payload.get("created_at") or _mtime_iso(f)),
                         "path": str(f),
                         "replay_cmd": " ".join(
                             self.build_replay_cmd(dataset_name=name, episode=ep, fps=fps)
@@ -1289,6 +1430,22 @@ class WorkflowManager:
                 )
             except Exception:
                 continue
+
+        # Sort newest group first, then episode ascending within each group
+        group_latest: dict[str, str] = {}
+        for it in items:
+            nm = str(it.get("name") or "")
+            ts = str(it.get("created_at") or "")
+            if ts > group_latest.get(nm, ""):
+                group_latest[nm] = ts
+        items.sort(
+            key=lambda it: (
+                group_latest.get(str(it.get("name") or ""), ""),
+                str(it.get("name") or ""),
+                -int(it.get("episode", 0)),
+            ),
+            reverse=True,
+        )
 
         return {
             "mode": self.hardware.active_mode,
@@ -1593,14 +1750,138 @@ class WorkflowManager:
         self.log("Stopped linear replay.")
         return {"status": "stopped", "workflow": self.active_workflow}
 
-    def delete_linear_trajectory(self, *, name: str, episode: int = 0) -> dict[str, Any]:
+    def _delete_single_real_episode(
+        self, real_ds: Path, dataset_name: str, episode_index: int
+    ) -> dict[str, Any]:
+        info_p = real_ds / "meta" / "info.json"
+        if not info_p.is_file():
+            shutil.rmtree(real_ds, ignore_errors=True)
+            self.log(f"[COLLECT] Deleted incomplete real dataset folder {dataset_name}")
+            return {"status": "deleted_dataset", "dataset": dataset_name, "episode_index": episode_index}
+
+        info = json.loads(info_p.read_text(encoding="utf-8"))
+        total_eps = int(info.get("total_episodes", 0))
+        fps = int(info.get("fps", 30))
+        if episode_index < 0 or episode_index >= total_eps:
+            raise FileNotFoundError(
+                f"Episode {episode_index} out of range (0..{max(0, total_eps - 1)}) in '{dataset_name}'."
+            )
+        if total_eps <= 1:
+            shutil.rmtree(real_ds, ignore_errors=True)
+            self.log(f"[COLLECT] Deleted last episode (#{episode_index}) and removed dataset '{dataset_name}'.")
+            return {"status": "deleted_dataset", "dataset": dataset_name, "episode_index": episode_index}
+
+        # Snapshot existing per-episode timestamps before deletion so remaining episodes keep their times
+        ep_lengths: dict[int, int] = {}
+        ep_file_keys: dict[int, tuple[int, int]] = {}
+        ep_meta_dir = real_ds / "meta" / "episodes"
+        if ep_meta_dir.is_dir():
+            try:
+                import pyarrow.parquet as pq
+
+                for mf in sorted(ep_meta_dir.glob("chunk-*/file-*.parquet")):
+                    tbl = pq.read_table(mf)
+                    cols = [
+                        c
+                        for c in ("episode_index", "length", "data/chunk_index", "data/file_index")
+                        if c in tbl.column_names
+                    ]
+                    for row in tbl.select(cols).to_pylist():
+                        eidx = int(row.get("episode_index", 0))
+                        ep_lengths[eidx] = int(row.get("length", 0))
+                        ep_file_keys[eidx] = (
+                            int(row.get("data/chunk_index", 0)),
+                            int(row.get("data/file_index", 0)),
+                        )
+            except Exception:
+                pass
+        old_timestamps = self._resolve_dataset_episode_timestamps(
+            real_ds, total_eps, fps, ep_lengths, ep_file_keys, info_p.stat().st_mtime
+        )
+
+        import gc
+        from lerobot.datasets.dataset_tools import delete_episodes
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+        tmp_dir = real_ds.parent / f".{dataset_name}_del_tmp_{int(time.time() * 1000)}"
+        bak_dir = real_ds.parent / f".{dataset_name}_del_bak_{int(time.time() * 1000)}"
+        try:
+            src_ds = LeRobotDataset(repo_id=f"local/{dataset_name}", root=real_ds)
+            new_ds = delete_episodes(
+                src_ds,
+                episode_indices=[episode_index],
+                output_dir=tmp_dir,
+                repo_id=f"local/{dataset_name}",
+            )
+            del src_ds, new_ds
+            gc.collect()
+
+            # Write re-indexed timestamps for remaining episodes
+            reindexed_ts: dict[str, str] = {}
+            new_idx = 0
+            for old_idx in range(total_eps):
+                if old_idx == episode_index:
+                    continue
+                if old_idx in old_timestamps:
+                    reindexed_ts[str(new_idx)] = old_timestamps[old_idx]
+                new_idx += 1
+            if reindexed_ts:
+                ts_out = tmp_dir / "meta" / "episode_timestamps.json"
+                ts_out.parent.mkdir(parents=True, exist_ok=True)
+                ts_out.write_text(json.dumps(reindexed_ts, indent=2, ensure_ascii=False), encoding="utf-8")
+
+            # Atomic-style swap with backup rollback safety
+            real_ds.rename(bak_dir)
+            try:
+                tmp_dir.rename(real_ds)
+            except Exception:
+                bak_dir.rename(real_ds)
+                raise
+            shutil.rmtree(bak_dir, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+        self.log(
+            f"[COLLECT] Deleted single episode #{episode_index} from real dataset '{dataset_name}' "
+            f"({total_eps - 1} episodes remaining)."
+        )
+        return {
+            "status": "deleted",
+            "dataset": dataset_name,
+            "episode_index": episode_index,
+            "remaining_episodes": total_eps - 1,
+        }
+
+    def delete_linear_trajectory(
+        self, *, name: str, episode: int = 0, delete_group: bool = False
+    ) -> dict[str, Any]:
         safe_name = re.sub(r"[^a-zA-Z0-9_\-]", "_", name.strip())
         deleted = False
+        if delete_group:
+            for is_real in (True, False):
+                for p in self._linear_store_dir(is_real=is_real).glob(f"{safe_name}_ep*.json"):
+                    p.unlink(missing_ok=True)
+                    deleted = True
+            real_ds = self.config.datasets_dir / safe_name
+            if safe_name and safe_name != "linear_teach" and real_ds.is_dir():
+                shutil.rmtree(real_ds, ignore_errors=True)
+                deleted = True
+                self.log(f"[TEACH] Deleted dataset folder '{safe_name}'.")
+            return {
+                "status": "deleted_group" if deleted else "not_found",
+                "name": safe_name,
+                "episode": episode,
+            }
         for is_real in (True, False):
             p = self._linear_store_dir(is_real=is_real) / f"{safe_name}_ep{episode:04d}.json"
             if p.exists():
                 p.unlink()
                 deleted = True
+        if not deleted:
+            real_ds = self.config.datasets_dir / safe_name
+            if safe_name and safe_name != "linear_teach" and real_ds.is_dir():
+                return self._delete_single_real_episode(real_ds, safe_name, episode)
         return {"status": "deleted" if deleted else "not_found", "name": safe_name, "episode": episode}
 
     # ------------------------------------------------------------------
@@ -1817,6 +2098,7 @@ class WorkflowManager:
                                 self._collect_action_ev.clear()
 
                             ep_frames = 0
+                            self._collect_ep_frames = 0
                             t_ep_start = time.monotonic()
                             unlimited = episode_time_s <= 0
                             while unlimited or (time.monotonic() - t_ep_start) < episode_time_s:
@@ -1827,12 +2109,12 @@ class WorkflowManager:
                                 if ep_frames % max(1, fps // 3) == 0:
                                     if unlimited:
                                         self._collect_stage_text = (
-                                            f"录制第 {ep_num}/{num_episodes} 条 · 已录 {elapsed_ep:.1f}s（手动模式，按 → 完成本条）"
+                                            f"正在录制第 {ep_num}/{num_episodes} 条 · 已录 {elapsed_ep:.1f}s（按 [空格 / →] 完成本条，[←] 重录）"
                                         )
                                     else:
                                         rem_ep = max(0.0, episode_time_s - elapsed_ep)
                                         self._collect_stage_text = (
-                                            f"录制第 {ep_num}/{num_episodes} 条 · 剩余 {rem_ep:.1f}s/{episode_time_s:.0f}s（按 → 提前完成）"
+                                            f"正在录制第 {ep_num}/{num_episodes} 条 · 剩余 {rem_ep:.1f}s/{episode_time_s:.0f}s（按 [空格 / →] 完成本条）"
                                         )
                                 leader, follower, _ = self.simulator.snapshot()
                                 frame: dict[str, Any] = {
@@ -1853,6 +2135,7 @@ class WorkflowManager:
                                     frame[f"observation.images.{cam_name}"] = rgb
                                 await asyncio.to_thread(dataset.add_frame, frame)
                                 ep_frames += 1
+                                self._collect_ep_frames = ep_frames
                                 self.current_step += 1
                                 rem = period - (time.monotonic() - t_tick)
                                 if rem > 0.002:
@@ -1881,6 +2164,8 @@ class WorkflowManager:
                                     f"正在保存第 {ep_num}/{num_episodes} 条 ({ep_frames} 帧 Parquet+MP4)..."
                                 )
                                 await asyncio.to_thread(dataset.save_episode)
+                                saved_ep_idx = max(0, int(getattr(dataset, "num_episodes", ep_num)) - 1)
+                                self._record_episode_timestamp(out_dir, saved_ep_idx)
                                 if self._collect_ctx is not None:
                                     self._collect_ctx["saved_episodes"] = (
                                         int(self._collect_ctx.get("saved_episodes", 0)) + 1
@@ -1898,21 +2183,35 @@ class WorkflowManager:
                                 stop_all = True
                             break
 
-                        if not stop_all and ep_num < num_episodes and reset_time_s > 0:
+                        if not stop_all and ep_num < num_episodes:
                             self._collect_stage = "resetting"
-                            t_rst = time.monotonic()
-                            while (time.monotonic() - t_rst) < reset_time_s:
-                                rem_s = max(0.0, reset_time_s - (time.monotonic() - t_rst))
+                            if reset_time_s <= 0:
                                 self._collect_stage_text = (
-                                    f"复位间隔 {rem_s:.1f}s（准备第 {ep_num + 1}/{num_episodes} 条，按 → 跳过）"
+                                    f"第 {ep_num} 条已保存！请摆放物体，准备好后按 [空格 / →] 开始第 {ep_num + 1}/{num_episodes} 条"
                                 )
-                                if self._collect_action_ev is not None and self._collect_action_ev.is_set():
-                                    if self._collect_action_cmd == "stop":
-                                        stop_all = True
-                                    self._collect_action_cmd = None
-                                    self._collect_action_ev.clear()
-                                    break
-                                await asyncio.sleep(0.1)
+                                self._notify_motion()
+                                while True:
+                                    if self._collect_action_ev is not None and self._collect_action_ev.is_set():
+                                        if self._collect_action_cmd == "stop":
+                                            stop_all = True
+                                        self._collect_action_cmd = None
+                                        self._collect_action_ev.clear()
+                                        break
+                                    await asyncio.sleep(0.08)
+                            else:
+                                t_rst = time.monotonic()
+                                while (time.monotonic() - t_rst) < reset_time_s:
+                                    rem_s = max(0.0, reset_time_s - (time.monotonic() - t_rst))
+                                    self._collect_stage_text = (
+                                        f"第 {ep_num} 条已保存 · {rem_s:.1f}s 后自动开始第 {ep_num + 1}/{num_episodes} 条（按 [空格 / →] 立即开始）"
+                                    )
+                                    if self._collect_action_ev is not None and self._collect_action_ev.is_set():
+                                        if self._collect_action_cmd == "stop":
+                                            stop_all = True
+                                        self._collect_action_cmd = None
+                                        self._collect_action_ev.clear()
+                                        break
+                                    await asyncio.sleep(0.1)
 
                     self._collect_stage = "completed"
                     self._collect_stage_text = f"采集完成：{safe_ds}（已落盘标准 LeRobotDataset v3.0）"
@@ -2047,6 +2346,7 @@ class WorkflowManager:
                                         "action": [leader[j] for j in JOINT_NAMES],
                                     }
                                 )
+                            self._collect_ep_frames = frame_i + 1
                             self.current_step += 1
                             await asyncio.sleep(tick)
                         cmd_act = self._collect_action_cmd
@@ -2108,6 +2408,7 @@ class WorkflowManager:
             self.state = "idle"
             self._collect_stage = "idle"
             self._collect_stage_text = ""
+            self._collect_ep_frames = 0
             await self.resume_real_monitor_if_idle()
             self.log(f"Data collection stopped (saved={saved_episodes}).")
         return {
@@ -2139,6 +2440,7 @@ class WorkflowManager:
                     ]
                     ep_lengths: dict[int, int] = {}
                     ep_tasks: dict[int, str] = {}
+                    ep_file_keys: dict[int, tuple[int, int]] = {}
                     ep_meta_files = sorted((ds_dir / "meta" / "episodes").glob("chunk-*/file-*.parquet"))
                     if ep_meta_files:
                         try:
@@ -2149,6 +2451,10 @@ class WorkflowManager:
                                 for row in tbl.to_pylist():
                                     eidx = int(row.get("episode_index", 0))
                                     ep_lengths[eidx] = int(row.get("length", 0))
+                                    ep_file_keys[eidx] = (
+                                        int(row.get("data/chunk_index", 0)),
+                                        int(row.get("data/file_index", 0)),
+                                    )
                                     tval = row.get("tasks")
                                     if isinstance(tval, list) and tval:
                                         ep_tasks[eidx] = str(tval[0])
@@ -2160,9 +2466,11 @@ class WorkflowManager:
                         rel_ds = str(ds_dir.relative_to(self.config.workspace_root)).replace("\\", "/")
                     except ValueError:
                         rel_ds = str(ds_dir)
-                    created_ts = datetime.fromtimestamp(
-                        info_p.stat().st_mtime, tz=timezone.utc
-                    ).isoformat()
+                    info_mtime = info_p.stat().st_mtime
+                    created_ts = datetime.fromtimestamp(info_mtime, tz=timezone.utc).isoformat()
+                    ep_timestamps = self._resolve_dataset_episode_timestamps(
+                        ds_dir, total_eps, fps, ep_lengths, ep_file_keys, info_mtime
+                    )
                     for ep_idx in range(total_eps):
                         n_frames = ep_lengths.get(
                             ep_idx, total_frames // max(1, total_eps)
@@ -2174,7 +2482,7 @@ class WorkflowManager:
                                 "task": ep_tasks.get(ep_idx, ""),
                                 "num_frames": n_frames,
                                 "fps": fps,
-                                "created_at": created_ts,
+                                "created_at": ep_timestamps.get(ep_idx, created_ts),
                                 "path": rel_ds,
                                 "source": "real",
                                 "has_video": bool(video_cams),
@@ -2212,6 +2520,21 @@ class WorkflowManager:
                     )
                 except Exception:
                     continue
+        # Sort newest datasets first (by latest created_at per dataset), then episode_index ascending
+        ds_latest: dict[str, str] = {}
+        for ep in episodes:
+            ds_key = str(ep.get("dataset", ""))
+            ts = str(ep.get("created_at", ""))
+            if ts > ds_latest.get(ds_key, ""):
+                ds_latest[ds_key] = ts
+        episodes.sort(
+            key=lambda e: (
+                ds_latest.get(str(e.get("dataset", "")), ""),
+                str(e.get("dataset", "")),
+                -int(e.get("episode_index", 0)),
+            ),
+            reverse=True,
+        )
         try:
             root_str = str(self.config.datasets_dir.relative_to(self.config.workspace_root)).replace("\\", "/")
         except ValueError:
@@ -2287,9 +2610,24 @@ class WorkflowManager:
     # Safety Controls, Independent Dual-Arm Sim, IK, Presets & Demo Routines
     # ------------------------------------------------------------------
     async def trigger_estop(self, reason: str = "Web Studio E-Stop") -> dict[str, Any]:
+        had_proc = self._active_proc_id is not None and self.process_registry.is_running(
+            self._active_proc_id
+        )
+        was_eval = self.active_workflow == "eval_rollout"
         self._stop_active_process()
         await self._cancel_background_task()
         self.bridge.trigger_estop(reason=reason)
+        if had_proc and self.hardware.active_mode == "real":
+            # Give Windows ~150ms to release the COM port after taskkill, then cut servo torque directly.
+            await asyncio.sleep(0.15)
+            hw_ok, hw_msg = await asyncio.to_thread(
+                self.bridge.set_torque, False, is_real_mode=True
+            )
+            self.log(f"[SAFETY] Direct hardware torque-off after subprocess E-STOP: {hw_msg} (ok={hw_ok})")
+        if was_eval:
+            self._eval_ctx["status"] = "estop"
+            self._eval_ctx["ended_at"] = time.time()
+            self._eval_logs.append(f"[E-STOP] {reason} — 已强制终止验证并切断机械臂扭矩")
         self.simulator.estop_latched = True
         self.simulator.torque_enabled = False
         self.active_workflow = "idle"
@@ -2317,11 +2655,33 @@ class WorkflowManager:
         if enabled and self.simulator.estop_latched:
             raise WorkflowConflictError("急停已锁定，请先解除急停后再使能扭矩。", code="ESTOP_LATCHED")
         is_real = self.hardware.active_mode == "real"
-        if is_real and self._active_proc_id is not None and self.process_registry.is_running(self._active_proc_id):
-            raise WorkflowConflictError(
-                f"当前正在运行 '{self.active_workflow}'（串口被占用），请先停止该任务再切换真机扭矩。",
-                code="WORKFLOW_BUSY",
-            )
+        proc_running = self._active_proc_id is not None and self.process_registry.is_running(
+            self._active_proc_id
+        )
+        if is_real and proc_running:
+            if enabled:
+                raise WorkflowConflictError(
+                    f"当前正在运行 '{self.active_workflow}'（串口被占用），请先停止该任务再使能真机扭矩。",
+                    code="WORKFLOW_BUSY",
+                )
+            # Disabling torque is a safety action: abort running rollout/replay subprocess immediately.
+            prev_wf = self.active_workflow
+            self._stop_active_process()
+            await self._cancel_background_task()
+            if prev_wf == "eval_rollout":
+                self._eval_ctx["status"] = "stopped"
+                self._eval_ctx["ended_at"] = time.time()
+                self._eval_logs.append("[SAFETY] 点击卸力 — 已中止验证并切断 6 轴扭矩")
+            self.active_workflow = "idle"
+            self.state = "idle"
+            await asyncio.sleep(0.15)
+        elif not enabled and self.active_workflow == "eval_rollout":
+            await self._cancel_background_task()
+            self._eval_ctx["status"] = "stopped"
+            self._eval_ctx["ended_at"] = time.time()
+            self._eval_logs.append("[SAFETY] 点击卸力 — 已中止仿真验证")
+            self.active_workflow = "idle"
+            self.state = "idle"
         # Controller mode switch aligned with ros2_control architecture:
         # - Torque OFF while idle -> FREEDRIVE (real_to_sim: torque disabled + always-on 30Hz state monitor)
         # - Torque ON  while idle -> POSITION CONTROL (sim_to_real: zero-jump torque enable + UI drive + 30Hz monitor)
@@ -2760,9 +3120,30 @@ class WorkflowManager:
         # In LeRobot v3.0 multiple episodes may share file-000.mp4; pick indexed or first available
         return mp4s[episode_index] if episode_index < len(mp4s) else mp4s[0]
 
-    def delete_episode(self, dataset_name: str, episode_index: int) -> dict[str, Any]:
+    def delete_episode(
+        self, dataset_name: str, episode_index: int = 0, *, delete_dataset: bool = False
+    ) -> dict[str, Any]:
         if ".." in dataset_name or "/" in dataset_name or "\\" in dataset_name:
             raise ValueError("Invalid dataset_name.")
+        if delete_dataset:
+            deleted_any = False
+            dry_ds = self.config.dry_run_dir / "datasets" / dataset_name
+            if dry_ds.is_dir():
+                shutil.rmtree(dry_ds, ignore_errors=True)
+                deleted_any = True
+                self.log(f"[COLLECT] Deleted dry_run dataset folder {dataset_name}")
+            real_ds = self.config.datasets_dir / dataset_name
+            if dataset_name != "linear_teach" and real_ds.is_dir():
+                shutil.rmtree(real_ds, ignore_errors=True)
+                deleted_any = True
+                self.log(f"[COLLECT] Deleted real dataset folder {dataset_name}")
+            if deleted_any:
+                return {
+                    "status": "deleted_dataset",
+                    "dataset": dataset_name,
+                    "episode_index": episode_index,
+                }
+            raise FileNotFoundError(f"Dataset '{dataset_name}' not found.")
         dry_ep = (
             self.config.dry_run_dir
             / "datasets"
@@ -2772,16 +3153,528 @@ class WorkflowManager:
         )
         if dry_ep.is_file():
             dry_ep.unlink()
+            ep_dir = dry_ep.parent
+            if ep_dir.is_dir() and not any(ep_dir.glob("episode_*.json")):
+                shutil.rmtree(ep_dir.parent, ignore_errors=True)
             self.log(f"[COLLECT] Deleted dry_run episode {dataset_name} #{episode_index}")
             return {"status": "deleted", "dataset": dataset_name, "episode_index": episode_index}
         real_ds = self.config.datasets_dir / dataset_name
         if real_ds.is_dir():
-            # For LeRobot v3.0 Parquet chunks, removing the dataset folder cleanly avoids corrupting episode indices
-            shutil.rmtree(real_ds, ignore_errors=True)
-            self.log(f"[COLLECT] Deleted real dataset folder {dataset_name}")
-            return {
-                "status": "deleted_dataset",
-                "dataset": dataset_name,
-                "episode_index": episode_index,
-            }
+            return self._delete_single_real_episode(real_ds, dataset_name, episode_index)
         raise FileNotFoundError(f"Episode {episode_index} not found in '{dataset_name}'.")
+
+    # ------------------------------------------------------------------
+    # Tab 8: Model Evaluation & Rollout Workbench
+    # ------------------------------------------------------------------
+    @property
+    def _eval_runs_path(self) -> Path:
+        return self.config.data_dir / "eval_runs.json"
+
+    def _read_dataset_default_task(self, dataset_root: str) -> str:
+        if not dataset_root:
+            return ""
+        p = Path(dataset_root)
+        if not p.is_absolute():
+            p = self.config.workspace_root / p
+        ep_meta_dir = p / "meta" / "episodes"
+        if ep_meta_dir.is_dir():
+            try:
+                import pyarrow.parquet as pq
+
+                for mf in sorted(ep_meta_dir.glob("chunk-*/file-*.parquet")):
+                    tbl = pq.read_table(mf, columns=["tasks"])
+                    for row in tbl.to_pylist():
+                        tval = row.get("tasks")
+                        if isinstance(tval, list) and tval:
+                            return str(tval[0])
+                        if isinstance(tval, str) and tval.strip():
+                            return tval.strip()
+            except Exception:
+                pass
+        return ""
+
+    def list_local_models(self) -> dict[str, Any]:
+        ckpt_root = self.config.workspace_root / "models" / "checkpoints"
+        models: list[dict[str, Any]] = []
+        task_cache: dict[str, str] = {}
+
+        if ckpt_root.is_dir():
+            for cfg_path in ckpt_root.rglob("pretrained_model/config.json"):
+                pm_dir = cfg_path.parent
+                try:
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                policy_type = str(cfg.get("type") or "unknown")
+                in_feats = cfg.get("input_features") or {}
+                cameras: list[str] = []
+                for fk, fv in in_feats.items():
+                    if fk.startswith("observation.images.") and isinstance(fv, dict):
+                        cname = fk.removeprefix("observation.images.")
+                        shape = fv.get("shape") or []
+                        if len(shape) == 3:
+                            cameras.append(f"{cname} ({shape[2]}x{shape[1]})")
+                        else:
+                            cameras.append(cname)
+
+                # Extract run group & step label from path: models/checkpoints/<group>/checkpoints/<step>/pretrained_model
+                try:
+                    rel_pm = str(pm_dir.relative_to(self.config.workspace_root)).replace("\\", "/")
+                    rel_parts = pm_dir.relative_to(ckpt_root).parts
+                except ValueError:
+                    rel_pm = str(pm_dir).replace("\\", "/")
+                    rel_parts = pm_dir.parts
+
+                group_name = rel_parts[0] if len(rel_parts) >= 1 else pm_dir.parent.name
+                step_label = "pretrained"
+                if len(rel_parts) >= 3 and rel_parts[-2] != "checkpoints":
+                    step_label = rel_parts[-2]
+                elif len(rel_parts) >= 2:
+                    step_label = rel_parts[-2]
+
+                dataset_repo = ""
+                dataset_root = ""
+                total_steps = 0
+                train_cfg_p = pm_dir / "train_config.json"
+                if train_cfg_p.is_file():
+                    try:
+                        tcfg = json.loads(train_cfg_p.read_text(encoding="utf-8"))
+                        ds_cfg = tcfg.get("dataset") or {}
+                        dataset_repo = str(ds_cfg.get("repo_id") or "")
+                        dataset_root = str(ds_cfg.get("root") or "")
+                        total_steps = int(tcfg.get("steps") or 0)
+                    except Exception:
+                        pass
+
+                default_task = ""
+                if dataset_root:
+                    if dataset_root not in task_cache:
+                        task_cache[dataset_root] = self._read_dataset_default_task(dataset_root)
+                    default_task = task_cache[dataset_root]
+
+                try:
+                    mtime = cfg_path.stat().st_mtime
+                    updated_at = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+                except Exception:
+                    updated_at = ""
+
+                models.append(
+                    {
+                        "id": rel_pm,
+                        "group": group_name,
+                        "checkpoint": step_label,
+                        "path": rel_pm,
+                        "policy_type": policy_type,
+                        "cameras": cameras,
+                        "chunk_size": cfg.get("chunk_size"),
+                        "n_action_steps": cfg.get("n_action_steps"),
+                        "dataset_repo": dataset_repo,
+                        "dataset_root": dataset_root,
+                        "total_steps": total_steps,
+                        "default_task": default_task,
+                        "updated_at": updated_at,
+                    }
+                )
+
+        # Sort newest group first, then checkpoint step descending within each group
+        group_latest: dict[str, str] = {}
+        for m in models:
+            g = str(m["group"])
+            ts = str(m["updated_at"])
+            if ts > group_latest.get(g, ""):
+                group_latest[g] = ts
+
+        models.sort(
+            key=lambda m: (
+                group_latest.get(str(m["group"]), ""),
+                str(m["group"]),
+                str(m["checkpoint"]),
+            ),
+            reverse=True,
+        )
+
+        cams_dict = self.build_cameras_dict()
+        cams_json = json.dumps(cams_dict, separators=(",", ":")) if cams_dict else ""
+        cal_dir = str((self.config.calibration_dir / "robots" / "so_follower")).replace("\\", "/")
+        try:
+            cal_dir = str(
+                (self.config.calibration_dir / "robots" / "so_follower").relative_to(
+                    self.config.workspace_root
+                )
+            ).replace("\\", "/")
+        except ValueError:
+            pass
+
+        return {
+            "models": models,
+            "count": len(models),
+            "defaults": {
+                "robot_type": "so101_follower",
+                "robot_port": self.config.follower_port,
+                "robot_id": self.config.follower_id,
+                "calibration_dir": cal_dir,
+                "cameras_json": cams_json,
+                "strategy_type": "base",
+                "inference_type": "sync",
+                "fps": 30,
+                "duration": 30.0,
+                "device": "cuda",
+                "interpolation_multiplier": 1,
+                "return_to_initial_position": True,
+                "display_data": False,
+            },
+        }
+
+    def build_rollout_cmd(
+        self,
+        *,
+        policy_path: str,
+        strategy_type: str = "base",
+        inference_type: str = "sync",
+        task: str = "",
+        duration: float = 30.0,
+        fps: float = 30.0,
+        device: str = "cuda",
+        interpolation_multiplier: int = 1,
+        return_to_initial_position: bool = True,
+        display_data: bool = False,
+        robot_type: str = "so101_follower",
+        robot_port: str | None = None,
+        robot_id: str | None = None,
+        calibration_dir: str | None = None,
+        cameras_json: str | None = None,
+        extra_args: str = "",
+    ) -> dict[str, Any]:
+        clean_policy = policy_path.strip()
+        if not clean_policy:
+            raise ValueError("请先选择一个本地模型或输入 --policy.path 路径。")
+        if any(ch in clean_policy for ch in (";", "|", "&", "`", "$", "\n", "\r")):
+            raise ValueError("policy_path 包含非法字符。")
+
+        f_port = (robot_port or self.config.follower_port or "COM12").strip()
+        f_id = (robot_id or self.config.follower_id or "arm101_follower_01").strip()
+        f_cal = (calibration_dir or "").strip()
+        if not f_cal:
+            f_cal = str(self.config.calibration_dir / "robots" / "so_follower")
+
+        cams_str = (cameras_json or "").strip()
+        if not cams_str:
+            cams_dict = self.build_cameras_dict()
+            if cams_dict:
+                cams_str = json.dumps(cams_dict, separators=(",", ":"))
+
+        # Validate extra_args against shell injection metacharacters
+        parsed_extra: list[str] = []
+        raw_extra = (extra_args or "").strip()
+        if raw_extra:
+            if any(ch in raw_extra for ch in (";", "|", "&", "`", "$", "\n", "\r", ">", "<")):
+                raise ValueError("附加 -- 参数中不能包含 shell 特殊字符（; | & ` $ < >）。")
+            try:
+                parsed_extra = shlex.split(raw_extra)
+            except ValueError as exc:
+                raise ValueError(f"附加参数引号解析失败: {exc}") from exc
+            for tok in parsed_extra:
+                if not tok.startswith("-"):
+                    raise ValueError(f"附加参数必须以 -- 开头，检测到非法项: '{tok}'")
+
+        rollout_exe = Path(sys.executable).parent / ("lerobot-rollout.exe" if sys.platform == "win32" else "lerobot-rollout")
+        if rollout_exe.is_file():
+            try:
+                exe_display = str(rollout_exe.relative_to(self.config.workspace_root))
+            except ValueError:
+                exe_display = str(rollout_exe)
+            argv_prefix = [str(rollout_exe)]
+        else:
+            exe_display = f"{sys.executable} -m lerobot.scripts.lerobot_rollout"
+            argv_prefix = [sys.executable, "-m", "lerobot.scripts.lerobot_rollout"]
+
+        flags: list[str] = [
+            f"--strategy.type={strategy_type}",
+            f"--inference.type={inference_type}",
+            f"--policy.path={clean_policy}",
+            f"--robot.type={robot_type}",
+            f"--robot.port={f_port}",
+            f"--robot.id={f_id}",
+            f"--robot.calibration_dir={f_cal}",
+        ]
+        if cams_str:
+            flags.append(f"--robot.cameras={cams_str}")
+        if task.strip():
+            flags.append(f"--task={task.strip()}")
+        flags.extend(
+            [
+                f"--fps={fps:g}",
+                f"--duration={duration:g}",
+                f"--device={device}",
+                f"--interpolation_multiplier={int(interpolation_multiplier)}",
+                f"--return_to_initial_position={'true' if return_to_initial_position else 'false'}",
+                f"--display_data={'true' if display_data else 'false'}",
+                "--play_sounds=false",
+            ]
+        )
+        flags.extend(parsed_extra)
+
+        argv = argv_prefix + flags
+
+        # Format readable PowerShell / shell copy-paste string
+        def _fmt_flag(fl: str) -> str:
+            if "=" in fl:
+                k, v = fl.split("=", 1)
+                if any(c in v for c in (" ", "{", "}", "'", '"')):
+                    escaped = v.replace('"', '\\"')
+                    return f'{k}="{escaped}"'
+            return fl
+
+        display_lines = [exe_display] + [f"  {_fmt_flag(fl)}" for fl in flags]
+        sep = " `\n" if sys.platform == "win32" else " \\\n"
+        display_cmd = sep.join(display_lines)
+
+        return {
+            "argv": argv,
+            "flags": flags,
+            "display_cmd": display_cmd,
+        }
+
+    def _parse_rollout_metrics(self, line: str) -> None:
+        # Example: Rollout: loop 29.5/30 Hz · over budget 1/148 · starved 0 · infer 109.0 ms (worst 109.0) · GPU 1.41/7.9 GiB
+        m_loop = re.search(r"loop\s+([\d.]+/[\d.]+\s*Hz)", line)
+        m_inf = re.search(r"infer\s+([\d.]+\s*ms)", line)
+        m_gpu = re.search(r"GPU\s+([\d.]+/[\d.]+\s*GiB)", line)
+        if m_loop or m_inf or m_gpu:
+            metrics = self._eval_ctx.setdefault("metrics", {})
+            if m_loop:
+                metrics["loop_hz"] = m_loop.group(1)
+            if m_inf:
+                metrics["infer_ms"] = m_inf.group(1)
+            if m_gpu:
+                metrics["gpu_mem"] = m_gpu.group(1)
+
+    async def start_eval_rollout(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.simulator.estop_latched:
+            raise WorkflowConflictError(
+                "急停已锁定 (E-STOP)，请先在顶栏解除急停后再启动模型验证。",
+                code="ESTOP_LATCHED",
+            )
+        built = self.build_rollout_cmd(**params)
+        await self._ensure_idle()
+
+        is_real = self.hardware.active_mode == "real"
+        self._eval_logs.clear()
+        self._eval_ctx = {
+            "status": "running",
+            "mode": "real" if is_real else "dry_run",
+            "policy_path": str(params.get("policy_path") or ""),
+            "command": built["display_cmd"],
+            "started_at": time.time(),
+            "ended_at": None,
+            "returncode": None,
+            "metrics": {},
+            "params": dict(params),
+        }
+        self._eval_logs.append(f"[EVAL] 启动模型验证 ({'真机' if is_real else '仿真 Dry-Run'}): {params.get('policy_path')}")
+
+        if is_real:
+            # Release Studio camera streams & serial port so lerobot-rollout has exclusive access.
+            self._camera_hub.release_all()
+            self.bridge.disconnect(return_to_rest=False, keep_torque=False)
+            await asyncio.sleep(0.15)
+            env = {
+                "PYTHONPATH": str(self.config.repos_dir / "lerobot" / "src"),
+                "PYTHONUNBUFFERED": "1",
+            }
+
+            def _on_eval_line(line: str) -> None:
+                self._eval_logs.append(line)
+                self._parse_rollout_metrics(line)
+                self.log(f"[EVAL] {line}")
+
+            managed = self.process_registry.spawn(
+                "eval_rollout",
+                "lerobot-rollout",
+                built["argv"],
+                cwd=self.config.workspace_root,
+                env_overrides=env,
+                on_line=_on_eval_line,
+            )
+            self._active_proc_id = "eval_rollout"
+            self.active_workflow = "eval_rollout"
+            self.state = "running"
+            self.log(f"[EVAL] Started lerobot-rollout (pid={managed.proc.pid}).")
+
+            async def _watch_eval_proc() -> None:
+                try:
+                    while self.process_registry.is_running("eval_rollout"):
+                        await asyncio.sleep(0.3)
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    rc = managed.returncode if managed.returncode is not None else managed.proc.poll()
+                    self._eval_ctx["returncode"] = rc
+                    if self._eval_ctx.get("status") == "running":
+                        self._eval_ctx["status"] = "completed" if rc == 0 else "error"
+                        self._eval_ctx["ended_at"] = time.time()
+                        self._eval_logs.append(f"[EVAL] 进程已退出 (code={rc})")
+                    if self._active_proc_id == "eval_rollout":
+                        self._active_proc_id = None
+                    if self.active_workflow == "eval_rollout":
+                        self.active_workflow = "idle"
+                        self.state = "estop" if self.simulator.estop_latched else "idle"
+                    if not self.simulator.estop_latched:
+                        await self.resume_real_monitor_if_idle()
+
+            self._task = asyncio.create_task(_watch_eval_proc())
+            return {
+                "status": "started",
+                "mode": "real",
+                "workflow": "eval_rollout",
+                "pid": managed.proc.pid,
+                "command": built["display_cmd"],
+            }
+
+        # Dry-run simulation rollout so UI & safety controls work end-to-end without hardware
+        self.active_workflow = "eval_rollout"
+        self.state = "running"
+        duration_s = float(params.get("duration") or 10.0)
+        fps = float(params.get("fps") or 30.0)
+        sim_cap = 15.0 if duration_s <= 0 else min(duration_s, 120.0)
+
+        async def _dry_eval_loop() -> None:
+            t0 = time.monotonic()
+            step = 0
+            try:
+                self._eval_logs.append(f"[DRY-RUN] Policy loaded: {params.get('policy_path')} (device={params.get('device', 'cuda')})")
+                while (time.monotonic() - t0) < sim_cap:
+                    if self.simulator.estop_latched:
+                        break
+                    t_now = time.monotonic() - t0
+                    wave = math.sin(t_now * 1.4)
+                    target = {
+                        "shoulder_pan": round(18.0 * wave, 2),
+                        "shoulder_lift": round(-20.0 + 18.0 * abs(wave), 2),
+                        "elbow_flex": round(32.0 - 12.0 * abs(wave), 2),
+                        "wrist_flex": round(-28.0 + 10.0 * wave, 2),
+                        "wrist_roll": round(15.0 * wave, 2),
+                        "gripper": 70.0 if wave > 0 else 18.0,
+                    }
+                    self.simulator.set_follower_joints(target)
+                    self._notify_motion()
+                    step += 1
+                    if step % 10 == 1:
+                        line = (
+                            f"Rollout: loop {fps:.1f}/{fps:g} Hz · over budget 0/{step * 3} · "
+                            f"starved 0 · infer 18.4 ms (worst 24.0) · GPU 1.41/7.9 GiB"
+                        )
+                        self._eval_logs.append(line)
+                        self._parse_rollout_metrics(line)
+                    await asyncio.sleep(0.1)
+                if self._eval_ctx.get("status") == "running":
+                    self._eval_ctx["status"] = "completed"
+                    self._eval_ctx["returncode"] = 0
+                    self._eval_ctx["ended_at"] = time.time()
+                    self._eval_logs.append("[DRY-RUN] 模拟验证已完成。")
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if self.active_workflow == "eval_rollout":
+                    self.active_workflow = "idle"
+                    self.state = "estop" if self.simulator.estop_latched else "idle"
+
+        self._task = asyncio.create_task(_dry_eval_loop())
+        return {
+            "status": "started",
+            "mode": "dry_run",
+            "workflow": "eval_rollout",
+            "command": built["display_cmd"],
+        }
+
+    async def stop_eval_rollout(self) -> dict[str, Any]:
+        had_proc = self._active_proc_id == "eval_rollout" and self.process_registry.is_running(
+            "eval_rollout"
+        )
+        if self._active_proc_id == "eval_rollout":
+            self.process_registry.terminate("eval_rollout")
+            self._active_proc_id = None
+        if self.active_workflow == "eval_rollout":
+            await self._cancel_background_task()
+            self.active_workflow = "idle"
+            self.state = "estop" if self.simulator.estop_latched else "idle"
+        self._eval_ctx["status"] = "stopped"
+        self._eval_ctx["ended_at"] = time.time()
+        self._eval_logs.append("[EVAL] 用户手动停止验证。")
+        self.log("[EVAL] Stopped eval_rollout.")
+        if had_proc and self.hardware.active_mode == "real" and not self.simulator.estop_latched:
+            await asyncio.sleep(0.15)
+            await self.resume_real_monitor_if_idle()
+        return {"status": "stopped", "workflow": self.active_workflow}
+
+    def get_eval_status(self) -> dict[str, Any]:
+        self._sync_process_state()
+        running = self.active_workflow == "eval_rollout"
+        started = self._eval_ctx.get("started_at")
+        ended = self._eval_ctx.get("ended_at")
+        elapsed_s = 0.0
+        if isinstance(started, (int, float)):
+            ref = time.time() if running else (ended if isinstance(ended, (int, float)) else time.time())
+            elapsed_s = round(max(0.0, ref - started), 1)
+        return {
+            "running": running,
+            "status": self._eval_ctx.get("status", "idle"),
+            "active_workflow": self.active_workflow,
+            "estop_latched": self.simulator.estop_latched,
+            "mode": self.hardware.active_mode,
+            "elapsed_s": elapsed_s,
+            "policy_path": self._eval_ctx.get("policy_path", ""),
+            "command": self._eval_ctx.get("command", ""),
+            "metrics": self._eval_ctx.get("metrics", {}),
+            "returncode": self._eval_ctx.get("returncode"),
+            "logs": list(self._eval_logs)[-120:],
+        }
+
+    def list_eval_runs(self) -> dict[str, Any]:
+        runs: list[dict[str, Any]] = []
+        if self._eval_runs_path.is_file():
+            try:
+                raw = json.loads(self._eval_runs_path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    runs = raw
+            except Exception:
+                runs = []
+        runs.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+        return {"runs": runs, "count": len(runs)}
+
+    def record_eval_run(
+        self,
+        *,
+        policy_path: str,
+        outcome: Literal["success", "partial", "fail"],
+        note: str = "",
+        duration_s: float = 0.0,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        runs = self.list_eval_runs()["runs"]
+        entry = {
+            "id": f"eval_{int(time.time() * 1000)}",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "policy_path": policy_path.strip(),
+            "outcome": outcome,
+            "note": note.strip(),
+            "duration_s": round(float(duration_s), 1),
+            "params": params or {},
+        }
+        runs.insert(0, entry)
+        self._eval_runs_path.parent.mkdir(parents=True, exist_ok=True)
+        self._eval_runs_path.write_text(
+            json.dumps(runs[:200], indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return {"status": "recorded", "run": entry, "count": len(runs)}
+
+    def delete_eval_run(self, run_id: str) -> dict[str, Any]:
+        runs = self.list_eval_runs()["runs"]
+        new_runs = [r for r in runs if str(r.get("id")) != run_id]
+        if len(new_runs) == len(runs):
+            raise FileNotFoundError(f"Eval run '{run_id}' not found.")
+        self._eval_runs_path.parent.mkdir(parents=True, exist_ok=True)
+        self._eval_runs_path.write_text(
+            json.dumps(new_runs, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return {"status": "deleted", "id": run_id, "count": len(new_runs)}

@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -200,7 +201,24 @@ class HardwareManager:
                     except Exception:
                         dshow_names = []
 
-                    max_idx = min(len(dshow_names), 4) if dshow_names else 3
+                    if not dshow_names and shutil.which("ffmpeg"):
+                        try:
+                            ff = subprocess.run(
+                                ["ffmpeg", "-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"],
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=3,
+                            )
+                            dshow_names = re.findall(
+                                r'"([^"]+)"\s+\(video\)',
+                                (ff.stdout or "") + "\n" + (ff.stderr or ""),
+                            )
+                        except Exception:
+                            dshow_names = []
+
+                    max_idx = max(3, min(len(dshow_names), 6)) if dshow_names else 3
                     for idx in range(max_idx):
                         cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
                         try:
@@ -421,11 +439,15 @@ class HardwareManager:
             "leader_file": str(leader_file),
         }
 
-    def probe(self, *, auto_match: bool = True) -> dict[str, Any]:
+    def probe(self, *, auto_match: bool = True, force_match: bool = False) -> dict[str, Any]:
         """Run complete hardware + capability probe and update active mode if auto."""
         serial_ports = self.probe_serial_ports()
         cameras = self.probe_cameras()
-        auto_matched = self.auto_match_devices(serial_ports, cameras, force=False) if auto_match else False
+        auto_matched = (
+            self.auto_match_devices(serial_ports, cameras, force=force_match)
+            if (auto_match or force_match)
+            else False
+        )
         os_capabilities = self.probe_capabilities()
         lerobot_available = bool(os_capabilities["packages"]["lerobot"])
 
