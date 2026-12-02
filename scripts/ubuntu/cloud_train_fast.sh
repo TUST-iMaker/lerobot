@@ -53,15 +53,22 @@ elif [[ "${POLICY}" == "pi05" || "${POLICY}" == "pi0" ]]; then
   EXTRAS="[pi]"
 fi
 
-if ! "${PY}" -c "import lerobot" >/dev/null 2>&1; then
-  uv pip install --python "${PY}" "lerobot${EXTRAS}" hf-transfer pyarrow accelerate
+if ! "${PY}" -c "import lerobot, datasets, transformers" >/dev/null 2>&1; then
+  UV_EXTRAS="dataset,training"
+  if [[ "${POLICY}" == "smolvla" ]]; then
+    UV_EXTRAS="${UV_EXTRAS},smolvla"
+  elif [[ "${POLICY}" == "pi05" || "${POLICY}" == "pi0" ]]; then
+    UV_EXTRAS="${UV_EXTRAS},pi"
+  fi
+  uv pip install --python "${PY}" "lerobot[${UV_EXTRAS}]" hf-transfer pyarrow
 fi
 
 # 4. Login to HuggingFace
 "${PY}" -c "from huggingface_hub import login; login(token='${HF_TOKEN}', add_to_git_credential=False)"
 
-# 5. Launch training & save train.log for Tab 7 Loss curve
-mkdir -p "${OUT_DIR}"
+# 5. Launch training & save train.log for Tab 7 Loss curve (lerobot-train requires OUT_DIR not to exist beforehand)
+LOG_TMP="${OUT_DIR}_train.log"
+rm -rf "${OUT_DIR}" "${LOG_TMP}"
 TRAIN_ARGS=(
   --dataset.repo_id="${DATASET_REPO}"
   --dataset.video_backend=pyav
@@ -80,7 +87,6 @@ TRAIN_ARGS=(
 if [[ "${POLICY}" == "smolvla" ]]; then
   TRAIN_ARGS=(
     --config_path=configs/train/smolvla_so101_cloud.yaml
-    --policy.empty_cameras=1
     "${TRAIN_ARGS[@]}"
   )
 elif [[ "${POLICY}" == "pi05" ]]; then
@@ -91,7 +97,9 @@ fi
 
 "${VENV_DIR}/bin/lerobot-train" \
   "${TRAIN_ARGS[@]}" \
-  2>&1 | tee "${OUT_DIR}/train.log"
+  2>&1 | tee "${LOG_TMP}"
+
+cp "${LOG_TMP}" "${OUT_DIR}/train.log"
 
 # 6. Upload train.log & all intermediate checkpoints (005000..030000) to HF so you can pick the best one
 "${PY}" - <<PY
