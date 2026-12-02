@@ -62,28 +62,35 @@ fi
 
 # 5. Launch training & save train.log for Tab 7 Loss curve
 mkdir -p "${OUT_DIR}"
-EXTRA_FLAGS=()
+TRAIN_ARGS=(
+  --dataset.repo_id="${DATASET_REPO}"
+  --dataset.video_backend=pyav
+  --policy.device=cuda
+  --policy.repo_id="${OUTPUT_REPO}"
+  --policy.push_to_hub=true
+  --output_dir="${OUT_DIR}"
+  --job_name="${JOB_NAME}"
+  --batch_size="${BATCH_SIZE}"
+  --steps="${STEPS}"
+  --save_freq="${SAVE_FREQ}"
+  --log_freq=200
+  --num_workers="${NUM_WORKERS}"
+)
+
 if [[ "${POLICY}" == "smolvla" ]]; then
-  EXTRA_FLAGS+=(--policy.path=lerobot/smolvla_base)
+  TRAIN_ARGS=(
+    --config_path=configs/train/smolvla_so101_cloud.yaml
+    --policy.empty_cameras=1
+    "${TRAIN_ARGS[@]}"
+  )
 elif [[ "${POLICY}" == "pi05" ]]; then
-  EXTRA_FLAGS+=(--policy.path=lerobot/pi05_base)
+  TRAIN_ARGS+=(--policy.path=lerobot/pi05_base)
+else
+  TRAIN_ARGS+=(--policy.type="${POLICY}")
 fi
 
 "${VENV_DIR}/bin/lerobot-train" \
-  --dataset.repo_id="${DATASET_REPO}" \
-  --dataset.video_backend=pyav \
-  --policy.type="${POLICY}" \
-  --policy.device=cuda \
-  --policy.repo_id="${OUTPUT_REPO}" \
-  --policy.push_to_hub=true \
-  --output_dir="${OUT_DIR}" \
-  --job_name="${JOB_NAME}" \
-  --batch_size="${BATCH_SIZE}" \
-  --steps="${STEPS}" \
-  --save_freq="${SAVE_FREQ}" \
-  --log_freq=200 \
-  --num_workers="${NUM_WORKERS}" \
-  "${EXTRA_FLAGS[@]}" \
+  "${TRAIN_ARGS[@]}" \
   2>&1 | tee "${OUT_DIR}/train.log"
 
 # 6. Upload train.log & all intermediate checkpoints (005000..030000) to HF so you can pick the best one
