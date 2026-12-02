@@ -294,6 +294,12 @@ class EvalRunDeleteRequest(BaseModel):
     id: str = Field(min_length=1, max_length=64)
 
 
+class TrainLogImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_name: str = Field(min_length=1, max_length=100)
+    raw_text: str = Field(min_length=1, max_length=5_000_000)
+
+
 class StudioRuntime:
     """Container holding all runtime managers on app.state.runtime."""
 
@@ -907,6 +913,29 @@ def create_app(config: StudioConfig | None = None) -> FastAPI:
             return _rt().workflows.delete_eval_run(req.id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    # ------------------------------------------------------------------
+    # Tab 7: Training Loss / Fit Curve Metrics
+    # ------------------------------------------------------------------
+    @fastapi_app.get("/api/workflows/train/runs")
+    async def train_runs_list() -> dict[str, Any]:
+        return _rt().workflows.list_training_runs()
+
+    @fastapi_app.get("/api/workflows/train/metrics/{run_name}")
+    async def train_metrics_get(run_name: str) -> dict[str, Any]:
+        try:
+            return _rt().workflows.get_training_metrics(run_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @fastapi_app.post("/api/workflows/train/metrics/import")
+    async def train_metrics_import(req: TrainLogImportRequest) -> dict[str, Any]:
+        try:
+            return _rt().workflows.import_training_log(req.run_name, req.raw_text)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
     # ------------------------------------------------------------------
     # Cameras

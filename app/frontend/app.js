@@ -2737,6 +2737,9 @@ function initTabs() {
       if (target === "plugins") {
         refreshPlugins();
       }
+      if (target === "vla") {
+        refreshTrainingRuns();
+      }
       if (target === "eval") {
         refreshEvalModels();
         refreshEvalStatus();
@@ -4105,6 +4108,356 @@ function bindActions() {
   });
 
   bindEvalWorkbench();
+  bindTrainMetricsChart();
+}
+
+/* ==========================================================================
+   Tab 7: Training Loss & Fit Curve Visualization (Canvas HiDPI)
+   ========================================================================== */
+function computeEMA(values, alpha = 0.18) {
+  const out = [];
+  let prev = null;
+  for (const v of values) {
+    if (v === null || v === undefined || !Number.isFinite(v)) {
+      out.push(null);
+      continue;
+    }
+    prev = prev === null ? v : alpha * v + (1 - alpha) * prev;
+    out.push(prev);
+  }
+  return out;
+}
+
+function drawTrainingLossChart(hoverIdx = -1) {
+  const canvas = $("train-loss-canvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(320, Math.floor(rect.width || 860));
+  const cssH = Math.max(180, Math.floor(rect.height || 240));
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const dark = state.theme === "dark";
+  ctx.fillStyle = dark ? "#141418" : "#F8F9FA";
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const data = state.trainMetricsData;
+  const pts = data?.points || [];
+  if (!pts.length) {
+    ctx.fillStyle = dark ? "#94A3B8" : "#64748B";
+    ctx.font = "12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("当前训练任务暂无曲线日志，点击右上角「导入日志」粘贴 lerobot-train 输出即可绘图", cssW / 2, cssH / 2);
+    ctx.textAlign = "left";
+    return;
+  }
+
+  const seriesCfg = [
+    { key: "loss", label: "Total Loss", color: "#2563EB", enabled: Boolean($("chk-train-loss")?.checked) },
+    { key: "l1_loss", label: "L1 Loss", color: "#16A34A", enabled: Boolean($("chk-train-l1")?.checked) },
+    { key: "kld_loss", label: "KLD Loss", color: "#D97706", enabled: Boolean($("chk-train-kld")?.checked) },
+    { key: "grad_norm", label: "GradNorm", color: "#9333EA", enabled: Boolean($("chk-train-grdn")?.checked) },
+  ].filter((s) => s.enabled);
+
+  const useEma = Boolean($("chk-train-ema")?.checked);
+  const useLogY = Boolean($("chk-train-logy")?.checked);
+
+  const padL = 54;
+  const padR = 20;
+  const padT = 26;
+  const padB = 28;
+  const plotW = Math.max(40, cssW - padL - padR);
+  const plotH = Math.max(40, cssH - padT - padB);
+
+  const minStep = pts[0].step;
+  const maxStep = Math.max(minStep + 1, pts[pts.length - 1].step);
+  const xOfStep = (s) => padL + ((s - minStep) / (maxStep - minStep)) * plotW;
+
+  const txVal = (v) => (useLogY ? Math.log10(Math.max(1e-4, v)) : v);
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  for (const s of seriesCfg) {
+    for (const p of pts) {
+      const v = p[s.key];
+      if (v === null || v === undefined || !Number.isFinite(v)) continue;
+      const tv = txVal(v);
+      if (tv < yMin) yMin = tv;
+      if (tv > yMax) yMax = tv;
+    }
+  }
+  if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+    yMin = 0;
+    yMax = 1;
+  }
+  const ySpan = Math.max(0.05, yMax - yMin);
+  const yPad = ySpan * 0.08;
+  const yLo = yMin - yPad;
+  const yHi = yMax + yPad;
+  const yOf = (v) => padT + plotH - ((txVal(v) - yLo) / Math.max(1e-6, yHi - yLo)) * plotH;
+
+  // Horizontal grid lines + Y ticks
+  ctx.strokeStyle = dark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.08)";
+  ctx.lineWidth = 1;
+  ctx.fillStyle = dark ? "#94A3B8" : "#64748B";
+  ctx.font = "10px monospace";
+  const yTicks = 4;
+  for (let i = 0; i <= yTicks; i++) {
+    const frac = i / yTicks;
+    const tv = yLo + frac * (yHi - yLo);
+    const y = padT + plotH - frac * plotH;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(cssW - padR, y);
+    ctx.stroke();
+    const rawV = useLogY ? Math.pow(10, tv) : tv;
+    const lbl = rawV >= 10 ? rawV.toFixed(1) : rawV >= 0.1 ? rawV.toFixed(2) : rawV.toFixed(3);
+    ctx.fillText(lbl, 6, y + 3);
+  }
+
+  // X ticks (steps)
+  const xTicks = 5;
+  ctx.textAlign = "center";
+  for (let i = 0; i <= xTicks; i++) {
+    const stepV = Math.round(minStep + (i / xTicks) * (maxStep - minStep));
+    const x = xOfStep(stepV);
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, padT + plotH);
+    ctx.stroke();
+    const sLbl = stepV >= 1000 ? `${(stepV / 1000).toFixed(stepV % 1000 === 0 ? 0 : 1)}k` : `${stepV}`;
+    ctx.fillText(sLbl, x, cssH - 8);
+  }
+  ctx.textAlign = "left";
+
+  // Checkpoint vertical dashed lines (e.g. 10k, 20k, 30k, 40k, 50k)
+  const ckpts = data?.checkpoints || [];
+  if (ckpts.length) {
+    ctx.save();
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = dark ? "rgba(148,163,184,0.35)" : "rgba(100,116,139,0.38)";
+    ctx.fillStyle = dark ? "#CBD5E1" : "#475569";
+    ctx.font = "10px monospace";
+    for (const ck of ckpts) {
+      if (ck < minStep || ck > maxStep) continue;
+      const x = xOfStep(ck);
+      ctx.beginPath();
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + plotH);
+      ctx.stroke();
+      const tag = ck >= 1000 ? `${Math.round(ck / 1000)}k` : `${ck}`;
+      ctx.fillText(`ckpt ${tag}`, Math.min(cssW - 46, x + 3), padT + 11);
+    }
+    ctx.restore();
+  }
+
+  // Plot each enabled series (raw faint + EMA smooth fit bold)
+  for (const s of seriesCfg) {
+    const rawVals = pts.map((p) => p[s.key]);
+    const emaVals = useEma ? computeEMA(rawVals, 0.2) : rawVals;
+
+    if (useEma) {
+      ctx.save();
+      ctx.strokeStyle = s.color;
+      ctx.globalAlpha = 0.24;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < pts.length; i++) {
+        const v = rawVals[i];
+        if (v === null || v === undefined || !Number.isFinite(v)) continue;
+        const x = xOfStep(pts[i].step);
+        const y = yOf(v);
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < pts.length; i++) {
+      const v = emaVals[i];
+      if (v === null || v === undefined || !Number.isFinite(v)) continue;
+      const x = xOfStep(pts[i].step);
+      const y = yOf(v);
+      if (!started) { ctx.moveTo(x, y); started = true; }
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Top legend
+  let lx = padL;
+  ctx.font = "11px sans-serif";
+  for (const s of seriesCfg) {
+    ctx.fillStyle = s.color;
+    ctx.fillRect(lx, 8, 10, 4);
+    ctx.fillStyle = dark ? "#E2E8F0" : "#1E293B";
+    ctx.fillText(s.label, lx + 14, 14);
+    lx += ctx.measureText(s.label).width + 28;
+  }
+
+  // Hover crosshair
+  if (hoverIdx >= 0 && hoverIdx < pts.length) {
+    const p = pts[hoverIdx];
+    const hx = xOfStep(p.step);
+    ctx.save();
+    ctx.strokeStyle = dark ? "rgba(255,255,255,0.4)" : "rgba(15,23,42,0.35)";
+    ctx.setLineDash([2, 2]);
+    ctx.beginPath();
+    ctx.moveTo(hx, padT);
+    ctx.lineTo(hx, padT + plotH);
+    ctx.stroke();
+    ctx.restore();
+
+    for (const s of seriesCfg) {
+      const v = p[s.key];
+      if (v === null || v === undefined || !Number.isFinite(v)) continue;
+      ctx.fillStyle = s.color;
+      ctx.beginPath();
+      ctx.arc(hx, yOf(v), 3.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+async function loadTrainingMetrics(runName) {
+  if (!runName) return;
+  const res = await apiFetch(`/api/workflows/train/metrics/${encodeURIComponent(runName)}`);
+  if (!res.ok || !res.data) return;
+  state.trainMetricsData = res.data;
+  const sum = res.data.summary || {};
+  const strip = $("train-metrics-summary");
+  if (strip) {
+    if (!sum.total_points) {
+      strip.innerHTML = `<span class="chip">${sum.fit_hint || "暂无曲线数据"}</span>`;
+    } else {
+      strip.innerHTML = `
+        <span class="chip chip-ok">步数: ${sum.max_step} (${sum.latest_epoch} epoch)</span>
+        <span class="chip">Loss: ${Number(sum.start_loss).toFixed(3)} → <strong>${Number(sum.final_loss).toFixed(3)}</strong></span>
+        ${sum.final_l1 !== null && sum.final_l1 !== undefined ? `<span class="chip">最终 L1: ${Number(sum.final_l1).toFixed(3)}</span>` : ""}
+        <span class="chip">最低 Loss: ${Number(sum.best_loss).toFixed(3)} @ step ${sum.best_loss_step}</span>
+        <span class="chip">${sum.fit_hint}</span>
+      `;
+    }
+  }
+  drawTrainingLossChart(-1);
+}
+
+async function refreshTrainingRuns() {
+  const res = await apiFetch("/api/workflows/train/runs");
+  const sel = $("train-run-select");
+  if (!res.ok || !sel) return;
+  const runs = res.data.runs || [];
+  if (!runs.length) {
+    sel.innerHTML = '<option value="">暂无本地训练目录</option>';
+    state.trainMetricsData = { points: [], checkpoints: [], summary: {} };
+    drawTrainingLossChart(-1);
+    return;
+  }
+  const prev = sel.value;
+  sel.innerHTML = runs
+    .map((r) => {
+      const tag = r.has_metrics ? "有曲线" : "无日志";
+      const ck = r.checkpoints?.length ? ` · ${r.checkpoints.length} 节点` : "";
+      return `<option value="${r.name}">${r.name} (${tag}${ck})</option>`;
+    })
+    .join("");
+  if (prev && runs.some((r) => r.name === prev)) sel.value = prev;
+  else sel.value = runs[0].name;
+  if ($("train-import-name") && !$("train-import-name").value.trim()) {
+    $("train-import-name").value = sel.value;
+  }
+  await loadTrainingMetrics(sel.value);
+}
+
+function bindTrainMetricsChart() {
+  $("train-run-select")?.addEventListener("change", (ev) => {
+    const name = ev.target.value;
+    if ($("train-import-name") && name) $("train-import-name").value = name;
+    loadTrainingMetrics(name);
+  });
+  $("btn-train-metrics-refresh")?.addEventListener("click", refreshTrainingRuns);
+  ["chk-train-loss", "chk-train-l1", "chk-train-kld", "chk-train-grdn", "chk-train-ema", "chk-train-logy"].forEach((id) => {
+    $(id)?.addEventListener("change", () => drawTrainingLossChart(-1));
+  });
+  $("btn-train-import-toggle")?.addEventListener("click", () => {
+    const box = $("train-log-import-box");
+    if (box) box.hidden = !box.hidden;
+  });
+  $("btn-train-import-submit")?.addEventListener("click", async () => {
+    const run_name = ($("train-import-name")?.value || $("train-run-select")?.value || "").trim();
+    const raw_text = ($("train-import-text")?.value || "").trim();
+    if (!run_name || !raw_text) {
+      showAnomalyToast("请填写训练任务名并粘贴训练日志");
+      return;
+    }
+    const res = await apiFetch("/api/workflows/train/metrics/import", {
+      method: "POST",
+      body: JSON.stringify({ run_name, raw_text }),
+    });
+    if (res.ok && res.data) {
+      if ($("train-log-import-box")) $("train-log-import-box").hidden = true;
+      if ($("train-import-text")) $("train-import-text").value = "";
+      await refreshTrainingRuns();
+      if ($("train-run-select")) $("train-run-select").value = run_name;
+      await loadTrainingMetrics(run_name);
+      showFeedbackToast(`已解析并保存 ${res.data.summary?.total_points || 0} 个训练指标点`, "ok");
+    } else {
+      showAnomalyToast(res.error || "解析训练日志失败");
+    }
+  });
+
+  const canvas = $("train-loss-canvas");
+  const tip = $("train-chart-tooltip");
+  if (canvas) {
+    canvas.addEventListener("mousemove", (ev) => {
+      const pts = state.trainMetricsData?.points || [];
+      if (!pts.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const padL = 54;
+      const padR = 20;
+      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left - padL) / Math.max(1, rect.width - padL - padR)));
+      const minStep = pts[0].step;
+      const maxStep = pts[pts.length - 1].step;
+      const targetStep = minStep + frac * (maxStep - minStep);
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const d = Math.abs(pts[i].step - targetStep);
+        if (d < bestDist) { bestDist = d; bestIdx = i; }
+      }
+      drawTrainingLossChart(bestIdx);
+      if (tip) {
+        const p = pts[bestIdx];
+        tip.hidden = false;
+        tip.textContent =
+          `Step: ${p.step} (epoch ${p.epoch})\n` +
+          `Loss: ${p.loss.toFixed(4)}  L1: ${p.l1_loss !== null ? p.l1_loss.toFixed(4) : "-"}\n` +
+          `KLD:  ${p.kld_loss !== null ? p.kld_loss.toFixed(4) : "-"}  Grad: ${p.grad_norm !== null ? p.grad_norm.toFixed(2) : "-"}\n` +
+          `LR:   ${p.lr !== null ? p.lr.toExponential(1) : "-"}`;
+      }
+    });
+    canvas.addEventListener("mouseleave", () => {
+      if (tip) tip.hidden = true;
+      drawTrainingLossChart(-1);
+    });
+    window.addEventListener("resize", () => {
+      if (state.activeTab === "vla") drawTrainingLossChart(-1);
+    });
+  }
 }
 
 /* ==========================================================================
@@ -4608,6 +4961,7 @@ async function bootstrap() {
     refreshEpisodes(),
     refreshPlugins(),
     loadVLAConfigs(),
+    refreshTrainingRuns(),
     refreshEvalModels(),
     refreshEvalRuns(),
   ]);
