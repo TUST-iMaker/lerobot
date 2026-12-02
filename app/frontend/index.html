@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Arm101 Studio — SO-ARM101 Robotics Workbench</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http%3A//www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%2318181b'/%3E%3Cpath d='M5 19h14M8 19v-4l4-6 4 3 3-5' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='9' r='1.8' fill='%23ffffff'/%3E%3Ccircle cx='19' cy='7' r='1.8' fill='%23ffffff'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=2026120202" />
+  <link rel="stylesheet" href="/static/styles.css?v=2026120203" />
 </head>
 <body>
   <div class="studio-shell" id="studio-shell">
@@ -121,7 +121,7 @@
             遥操作: 关
           </button>
 
-          <div class="torque-capsule" role="group" aria-label="Torque Control">
+          <div class="torque-capsule" id="torque-capsule" role="group" aria-label="Torque Control">
             <span id="torque-badge" class="torque-status-text">
               <span class="status-dot dot-ok"></span>扭矩: 已使能
             </span>
@@ -916,11 +916,11 @@
                 <label>
                   <span>--strategy.type</span>
                   <select id="eval-strategy">
-                    <option value="base" selected>base (标准闭环)</option>
-                    <option value="episodic">episodic (多回合)</option>
-                    <option value="sentry">sentry</option>
-                    <option value="highlight">highlight</option>
-                    <option value="dagger">dagger</option>
+                    <option value="base" selected>标准闭环验证 · 不录数 (base)</option>
+                    <option value="episodic">分回合验证录数 · 同 record (episodic)</option>
+                    <option value="sentry">哨兵长跑自动录数 (sentry)</option>
+                    <option value="highlight">精彩片段缓冲录数 (highlight)</option>
+                    <option value="dagger">人机协同纠偏采数 (dagger)</option>
                   </select>
                 </label>
                 <label>
@@ -1119,6 +1119,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=2026120203"></script>
+  <script type="module" src="/static/app.js?v=2026120204"></script>
 </body>
 </html>

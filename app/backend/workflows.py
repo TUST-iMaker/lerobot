@@ -3600,12 +3600,35 @@ class WorkflowManager:
             self.state = "estop" if self.simulator.estop_latched else "idle"
         self._eval_ctx["status"] = "stopped"
         self._eval_ctx["ended_at"] = time.time()
-        self._eval_logs.append("[EVAL] 用户手动停止验证。")
-        self.log("[EVAL] Stopped eval_rollout.")
-        if had_proc and self.hardware.active_mode == "real" and not self.simulator.estop_latched:
-            await asyncio.sleep(0.15)
-            await self.resume_real_monitor_if_idle()
-        return {"status": "stopped", "workflow": self.active_workflow}
+        hold_position = not self.simulator.estop_latched
+        if hold_position:
+            self.simulator.torque_enabled = True
+            if had_proc and self.hardware.active_mode == "real":
+                await asyncio.sleep(0.15)
+                try:
+                    # Zero-jump lock at current encoder pose so the arm holds stiff instead of dropping
+                    await asyncio.to_thread(
+                        self.bridge.set_sync_mode,
+                        "sim_to_real",
+                        is_real_mode=True,
+                        safety_confirmed=True,
+                    )
+                    self._eval_logs.append("[EVAL] 已停止验证并上力僵直锁位（托住机械臂后可点右上角「点击卸力」或「蜷缩休眠」）。")
+                except Exception as exc:
+                    await asyncio.to_thread(self.bridge.set_torque, True, is_real_mode=True)
+                    self._eval_logs.append(f"[EVAL] 已停止验证并尝试保持扭矩锁位（{exc}）。")
+            else:
+                self._eval_logs.append("[EVAL] 已停止验证并保持当前姿态上力锁位。")
+        else:
+            self._eval_logs.append("[EVAL] 用户手动停止验证。")
+        self.log("[EVAL] Stopped eval_rollout (hold_position=%s)." % hold_position)
+        return {
+            "status": "stopped",
+            "workflow": self.active_workflow,
+            "hold_position": hold_position,
+            "torque_enabled": self.simulator.torque_enabled,
+            "estop_latched": self.simulator.estop_latched,
+        }
 
     def get_eval_status(self) -> dict[str, Any]:
         self._sync_process_state()

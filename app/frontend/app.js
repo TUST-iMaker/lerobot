@@ -830,6 +830,9 @@ function updateSafetyUI(safety) {
   if (btnTorque) {
     btnTorque.textContent = state.torqueEnabled ? "点击卸力" : "点击上力";
   }
+  if (!state.torqueEnabled || state.estopLatched) {
+    $("torque-capsule")?.classList.remove("torque-hold-highlight");
+  }
 
   const eBadge = $("estop-badge");
   const btnReset = $("btn-global-reset");
@@ -4463,6 +4466,7 @@ function bindEvalWorkbench() {
       body: JSON.stringify(payload),
     });
     if (res.ok) {
+      $("torque-capsule")?.classList.remove("torque-hold-highlight");
       state.activeWorkflow = "eval_rollout";
       state._wasEvalRunning = true;
       ensureEvalPolling(true);
@@ -4482,8 +4486,20 @@ function bindEvalWorkbench() {
     const res = await apiFetch("/api/workflows/eval/stop", { method: "POST" });
     if (res.ok) {
       state.activeWorkflow = "idle";
+      if (res.data?.hold_position) {
+        updateSafetyUI({
+          torque_enabled: Boolean(res.data.torque_enabled ?? true),
+          estop_latched: Boolean(res.data.estop_latched ?? false),
+        });
+        $("torque-capsule")?.classList.add("torque-hold-highlight");
+        showFeedbackToast(
+          "已停止验证并上力僵直锁位 — 托住机械臂后可点右上角「点击卸力」或「蜷缩休眠」",
+          "warn"
+        );
+      } else {
+        showFeedbackToast("已停止模型验证并恢复监控", "info");
+      }
       await refreshEvalStatus();
-      showFeedbackToast("已停止模型验证并恢复监控", "info");
     } else {
       showAnomalyToast(res.error || "停止验证失败");
     }

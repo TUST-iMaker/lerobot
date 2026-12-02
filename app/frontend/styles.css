@@ -2755,6 +2755,30 @@ html[data-theme="dark"] .sim-lock-banner {
   color: var(--text-secondary);
 }
 
+@keyframes torqueHoldPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.55), 0 0 10px rgba(217, 119, 6, 0.35);
+    border-color: #D97706;
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(217, 119, 6, 0.85), 0 0 16px rgba(217, 119, 6, 0.55);
+    border-color: #B45309;
+  }
+}
+
+.torque-capsule.torque-hold-highlight {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: #D97706;
+  animation: torqueHoldPulse 1.3s ease-in-out infinite;
+}
+
+.torque-capsule.torque-hold-highlight .btn-torque-toggle {
+  background: #D97706;
+  color: #FFFFFF;
+  border-color: #B45309;
+  font-weight: 600;
+}
+
 @container (max-width: 780px) {
   .eval-model-row {
     grid-template-columns: 1fr;
