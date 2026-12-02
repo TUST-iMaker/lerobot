@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Arm101 Studio — SO-ARM101 Robotics Workbench</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http%3A//www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%2318181b'/%3E%3Cpath d='M5 19h14M8 19v-4l4-6 4 3 3-5' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='9' r='1.8' fill='%23ffffff'/%3E%3Ccircle cx='19' cy='7' r='1.8' fill='%23ffffff'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=2026120201" />
+  <link rel="stylesheet" href="/static/styles.css?v=2026120202" />
 </head>
 <body>
   <div class="studio-shell" id="studio-shell">
@@ -431,70 +431,86 @@
 
           <!-- 3. 5-DOF + Gripper Kinematic Simulation & Bidirectional Sync -->
           <section id="panel-sim" class="tab-panel" role="tabpanel" hidden>
-            <div class="card sim-sync-toolbar">
-              <div class="sim-toolbar-left">
-                <label class="inline-field" for="sim-sync-direction">
-                  <strong>Sync Direction</strong>
-                  <select id="sim-sync-direction" data-testid="sim-sync-direction" aria-label="Sync Direction">
+            <div class="card sim-sync-card">
+              <div class="sim-sync-toolbar">
+                <div class="sim-toolbar-left">
+                  <span class="sim-section-tag">同步方向 <span class="sub-en">Sync</span></span>
+                  <div class="sim-mode-seg" id="sim-mode-seg" role="group" aria-label="同步方向切换">
+                    <button type="button" class="sim-seg-btn active" data-sync="off" data-testid="btn-sync-off">
+                      <span>纯仿真</span><span class="seg-en">Pure Sim</span>
+                    </button>
+                    <button type="button" class="sim-seg-btn" data-sync="real_to_sim" data-testid="btn-sync-real-to-sim">
+                      <span>手掰真机 → 3D</span><span class="seg-en">Real→Sim</span>
+                    </button>
+                    <button type="button" class="sim-seg-btn sim-seg-warn" data-sync="sim_to_real" data-testid="btn-sync-sim-to-real">
+                      <span>电脑控真机</span><span class="seg-en">Sim→Real</span>
+                    </button>
+                  </div>
+                  <select id="sim-sync-direction" data-testid="sim-sync-direction" aria-label="Sync Direction" hidden>
                     <option value="off">Pure Sim (纯仿真)</option>
                     <option value="real_to_sim">Real → Sim (只读真机)</option>
                     <option value="sim_to_real">Sim → Real (电脑驱动真机)</option>
                   </select>
-                </label>
-                <label class="inline-field" title="防误触保护：确认机械臂活动半径内桌面无水杯或障碍物后再通电驱动真机">
-                  <input id="chk-sim-safety" type="checkbox" checked />
-                  <span>确认桌面无障碍</span>
-                </label>
-                <button type="button" class="btn btn-xs btn-primary" data-testid="btn-apply-sync-mode" id="btn-apply-sync-mode">Apply Sync</button>
-                <span id="sim-sync-status" class="mono-meta">同步: off</span>
+                  <button type="button" class="btn btn-xs btn-primary" data-testid="btn-apply-sync-mode" id="btn-apply-sync-mode" hidden>Apply Sync</button>
+                  <label class="inline-field" title="防误触保护：确认机械臂活动半径内桌面无水杯或障碍物后再通电驱动真机">
+                    <input id="chk-sim-safety" type="checkbox" checked />
+                    <span>桌面无障碍</span>
+                  </label>
+                </div>
+                <div class="sim-toolbar-right">
+                  <label class="inline-field">
+                    <input id="chk-sim-ik-drag" type="checkbox" checked />
+                    <span>红圈拖拽 <span class="sub-en">IK</span></span>
+                  </label>
+                  <label class="link-toggle-pill active" id="sim-linked-pill">
+                    <input id="chk-sim-linked" data-testid="chk-sim-linked" type="checkbox" checked />
+                    <span id="sim-linked-text">主从联动: 开</span>
+                  </label>
+                </div>
               </div>
-              <div class="sim-toolbar-right">
-                <label class="inline-field">
-                  <input id="chk-sim-ik-drag" type="checkbox" checked />
-                  <span>允许拖拽红圈 IK</span>
-                </label>
-                <label class="link-toggle-pill active" id="sim-linked-pill">
-                  <input id="chk-sim-linked" data-testid="chk-sim-linked" type="checkbox" checked />
-                  <span id="sim-linked-text">Link Leader-Follower: 开</span>
-                </label>
+              <div id="sim-sync-banner" data-testid="sim-sync-banner" class="sim-sync-banner sync-off">
+                <span class="sim-sync-dot"></span>
+                <span id="sim-sync-banner-text">纯仿真模式 — 仅驱动左侧 3D 虚拟机械臂，真实机械臂无动作</span>
+                <span id="sim-sync-status" class="mono-meta" style="margin-left:auto">同步: off</span>
               </div>
             </div>
 
             <div class="card ik-bar-card" id="sim-ik-card">
               <div class="panel-header">
                 <div class="btn-group">
-                  <h3 id="ik-target-arm-label">主臂末端 IK 坐标 (联动从臂, mm)</h3>
-                  <select id="sim-ik-arm-select" aria-label="IK Target Arm" style="width:96px">
+                  <h3 id="ik-target-arm-label">主臂末端空间定位 <span class="sub-en">IK · mm</span></h3>
+                  <select id="sim-ik-arm-select" aria-label="IK Target Arm" style="width:92px">
                     <option value="follower">从臂</option>
                     <option value="leader">主臂</option>
                   </select>
+                  <span id="sim-ik-reach-badge" data-testid="sim-ik-reach-badge" class="status-tag tag-ok">可达 · 实时逆解</span>
                 </div>
                 <div class="btn-group">
-                  <span class="mono-meta">拖动滑块实时逆解 · 或输入坐标点 Run IK</span>
-                  <button type="button" class="btn btn-xs btn-primary" data-testid="btn-apply-ik" id="btn-apply-ik">Run IK</button>
+                  <span class="mono-meta">拖动滑块实时逆解 · 或输入坐标点定位</span>
+                  <button type="button" class="btn btn-xs btn-primary" data-testid="btn-apply-ik" id="btn-apply-ik">执行定位 <span class="sub-en-btn">IK</span></button>
                 </div>
               </div>
               <div class="ik-sliders-grid">
                 <div class="ik-slider-row">
-                  <span class="ik-axis-tag">X 前后</span>
+                  <span class="ik-axis-tag">前后 <span class="sub-en">X</span></span>
                   <input type="range" class="joint-slider ik-live-slider" id="ik-slider-x" data-axis="x" min="80" max="420" step="1" value="391" />
                   <input id="ik-x" type="number" value="391" step="5" />
                   <span class="mono-meta">mm</span>
                 </div>
                 <div class="ik-slider-row">
-                  <span class="ik-axis-tag">Y 左右</span>
+                  <span class="ik-axis-tag">左右 <span class="sub-en">Y</span></span>
                   <input type="range" class="joint-slider ik-live-slider" id="ik-slider-y" data-axis="y" min="-260" max="260" step="1" value="0" />
                   <input id="ik-y" type="number" value="0" step="5" />
                   <span class="mono-meta">mm</span>
                 </div>
                 <div class="ik-slider-row">
-                  <span class="ik-axis-tag">Z 高低</span>
+                  <span class="ik-axis-tag">高低 <span class="sub-en">Z</span></span>
                   <input type="range" class="joint-slider ik-live-slider" id="ik-slider-z" data-axis="z" min="10" max="420" step="1" value="226" />
                   <input id="ik-z" type="number" value="226" step="5" />
                   <span class="mono-meta">mm</span>
                 </div>
                 <div class="ik-slider-row">
-                  <span class="ik-axis-tag">Grip 夹爪</span>
+                  <span class="ik-axis-tag">夹爪 <span class="sub-en">Grip</span></span>
                   <input type="range" class="joint-slider ik-live-slider" id="ik-slider-grip" data-axis="grip" min="0" max="100" step="1" value="20" />
                   <input id="ik-grip" type="number" value="20" min="0" max="100" step="5" />
                   <span class="mono-meta">%</span>
@@ -505,9 +521,12 @@
             <div class="split-resizer-h" id="sim-ik-resizer" data-testid="sim-ik-resizer" title="拖拽上下调整末端 IK 坐标区与下方关节滑块区的高度"></div>
 
             <div class="resizable-row-wrap sim-sliders-grid" id="sim-arms-wrap">
-              <div class="card flex-card sliders-card" id="sim-leader-card" style="flex:1 1 50%;min-width:260px">
+              <div class="card flex-card sliders-card card-active-arm" id="sim-leader-card" style="flex:1 1 50%;min-width:260px">
                 <div class="panel-header">
-                  <h3>Leader Arm (主臂 5-DOF + 夹爪)</h3>
+                  <div class="btn-group">
+                    <h3>主臂关节 <span class="sub-en">Leader · 5-DOF + Gripper</span></h3>
+                    <span id="sim-leader-active-badge" class="status-tag tag-ok">当前控制中</span>
+                  </div>
                   <button type="button" class="btn btn-xs btn-secondary" id="btn-sim-leader-home">归中位</button>
                 </div>
                 <div id="sim-leader-sliders" class="joints-list"></div>
@@ -518,10 +537,15 @@
               <div class="card flex-card sliders-card" id="sim-follower-card" style="flex:1 1 50%;min-width:260px">
                 <div class="panel-header">
                   <div class="btn-group">
-                    <h3>Follower Arm (从臂 5-DOF + 夹爪)</h3>
-                    <span id="sim-follower-lock-badge" class="status-tag tag-warn" hidden>主从联动锁定中</span>
+                    <h3>从臂关节 <span class="sub-en">Follower · 5-DOF + Gripper</span></h3>
+                    <span id="sim-follower-lock-badge" class="status-tag tag-warn">跟随主臂</span>
+                    <span id="sim-follower-active-badge" class="status-tag tag-ok" hidden>独立控制中</span>
                   </div>
                   <button type="button" class="btn btn-xs btn-secondary" id="btn-sim-follower-home">归中位</button>
+                </div>
+                <div id="sim-follower-lock-banner" data-testid="sim-follower-lock-banner" class="sim-lock-banner">
+                  <span>已锁定：当前自动跟随左侧主臂同步运动</span>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btn-sim-unlock-follower" data-testid="btn-sim-unlock-follower">解锁独立控制</button>
                 </div>
                 <div id="sim-follower-sliders" class="joints-list"></div>
               </div>
@@ -1095,6 +1119,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=2026120202"></script>
+  <script type="module" src="/static/app.js?v=2026120203"></script>
 </body>
 </html>
