@@ -4393,6 +4393,30 @@ function bindTrainMetricsChart() {
   ["chk-train-loss", "chk-train-l1", "chk-train-kld", "chk-train-grdn", "chk-train-ema", "chk-train-logy"].forEach((id) => {
     $(id)?.addEventListener("change", () => drawTrainingLossChart(-1));
   });
+  $("btn-train-pick-file")?.addEventListener("click", () => {
+    $("train-import-file")?.click();
+  });
+  $("train-import-file")?.addEventListener("change", async (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    const raw_text = await file.text();
+    const selVal = ($("train-run-select")?.value || "").trim();
+    const fallbackName = file.name.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_\-]/g, "_") || "imported_run";
+    const run_name = selVal || ($("train-import-name")?.value || "").trim() || fallbackName;
+    const res = await apiFetch("/api/workflows/train/metrics/import", {
+      method: "POST",
+      body: JSON.stringify({ run_name, raw_text }),
+    });
+    ev.target.value = "";
+    if (res.ok && res.data) {
+      await refreshTrainingRuns();
+      if ($("train-run-select")) $("train-run-select").value = run_name;
+      await loadTrainingMetrics(run_name);
+      showFeedbackToast(`已读取本地文件「${file.name}」，解析 ${res.data.summary?.total_points || 0} 个指标点`, "ok");
+    } else {
+      showAnomalyToast(res.error || `无法从「${file.name}」解析训练日志`);
+    }
+  });
   $("btn-train-import-toggle")?.addEventListener("click", () => {
     const box = $("train-log-import-box");
     if (box) box.hidden = !box.hidden;

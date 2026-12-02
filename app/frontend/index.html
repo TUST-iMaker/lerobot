@@ -857,7 +857,9 @@
                   <label class="eval-check-inline"><input id="chk-train-grdn" type="checkbox" /><span>GradNorm</span></label>
                   <label class="eval-check-inline"><input id="chk-train-ema" type="checkbox" checked /><span>平滑拟合</span></label>
                   <label class="eval-check-inline"><input id="chk-train-logy" type="checkbox" checked /><span>对数坐标</span></label>
-                  <button type="button" class="btn btn-xs btn-secondary" id="btn-train-import-toggle">导入日志</button>
+                  <input id="train-import-file" type="file" accept=".log,.txt,.jsonl" hidden />
+                  <button type="button" class="btn btn-xs btn-primary" id="btn-train-pick-file" data-testid="btn-train-pick-file" title="直接选择本地 train.log / .jsonl 文件读取并绘图">选本地日志</button>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btn-train-import-toggle">粘贴日志</button>
                 </div>
               </div>
 
@@ -1157,6 +1159,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=2026120205"></script>
+  <script type="module" src="/static/app.js?v=2026120206"></script>
 </body>
 </html>
