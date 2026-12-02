@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Arm101 Studio — SO-ARM101 Robotics Workbench</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http%3A//www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%2318181b'/%3E%3Cpath d='M5 19h14M8 19v-4l4-6 4 3 3-5' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='9' r='1.8' fill='%23ffffff'/%3E%3Ccircle cx='19' cy='7' r='1.8' fill='%23ffffff'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=2026120202" />
+  <link rel="stylesheet" href="/static/styles.css?v=2026120204" />
 </head>
 <body>
   <div class="studio-shell" id="studio-shell">
@@ -121,7 +121,7 @@
             遥操作: 关
           </button>
 
-          <div class="torque-capsule" role="group" aria-label="Torque Control">
+          <div class="torque-capsule" id="torque-capsule" role="group" aria-label="Torque Control">
             <span id="torque-badge" class="torque-status-text">
               <span class="status-dot dot-ok"></span>扭矩: 已使能
             </span>
@@ -841,6 +841,44 @@
               <span>3. 训练完成后点「复制真机推理命令」在机械臂上闭环评估</span>
             </div>
 
+            <div class="card" id="train-metrics-card" data-testid="train-metrics-card">
+              <div class="panel-header">
+                <div class="btn-group">
+                  <h3>训练拟合曲线与 Loss 函数 <span class="sub-en">Loss / L1 / KLD / EMA</span></h3>
+                  <select id="train-run-select" data-testid="train-run-select" aria-label="选择训练任务" style="min-width:190px">
+                    <option value="">正在加载训练任务...</option>
+                  </select>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btn-train-metrics-refresh">刷新</button>
+                </div>
+                <div class="btn-group">
+                  <label class="eval-check-inline"><input id="chk-train-loss" type="checkbox" checked /><span>Loss</span></label>
+                  <label class="eval-check-inline"><input id="chk-train-l1" type="checkbox" checked /><span>L1</span></label>
+                  <label class="eval-check-inline"><input id="chk-train-kld" type="checkbox" checked /><span>KLD</span></label>
+                  <label class="eval-check-inline"><input id="chk-train-grdn" type="checkbox" /><span>GradNorm</span></label>
+                  <label class="eval-check-inline"><input id="chk-train-ema" type="checkbox" checked /><span>平滑拟合</span></label>
+                  <label class="eval-check-inline"><input id="chk-train-logy" type="checkbox" checked /><span>对数坐标</span></label>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btn-train-import-toggle">导入日志</button>
+                </div>
+              </div>
+
+              <div id="train-metrics-summary" class="eval-meta-strip">
+                <span class="chip">等待加载训练曲线...</span>
+              </div>
+
+              <div class="train-chart-wrap mt-8">
+                <canvas id="train-loss-canvas" data-testid="train-loss-canvas" class="train-loss-canvas" width="900" height="240"></canvas>
+                <div id="train-chart-tooltip" class="train-chart-tooltip" hidden></div>
+              </div>
+
+              <div id="train-log-import-box" class="train-import-box mt-8" hidden>
+                <div class="train-import-row">
+                  <input id="train-import-name" type="text" placeholder="训练任务名（如 act_wangzai_50k）" style="width:220px" />
+                  <button type="button" class="btn btn-xs btn-primary" id="btn-train-import-submit">解析并保存曲线</button>
+                </div>
+                <textarea id="train-import-text" rows="4" placeholder="粘贴 lerobot-train 终端日志（包含 step:... loss:... grdn:... lr:... l1_loss:... kld_loss:...）"></textarea>
+              </div>
+            </div>
+
             <div class="card">
               <div class="panel-header">
                 <h3>1. 选择训练数据集 &amp; 5 步 Action Chunk 预演</h3>
@@ -916,11 +954,11 @@
                 <label>
                   <span>--strategy.type</span>
                   <select id="eval-strategy">
-                    <option value="base" selected>base (标准闭环)</option>
-                    <option value="episodic">episodic (多回合)</option>
-                    <option value="sentry">sentry</option>
-                    <option value="highlight">highlight</option>
-                    <option value="dagger">dagger</option>
+                    <option value="base" selected>标准闭环验证 · 不录数 (base)</option>
+                    <option value="episodic">分回合验证录数 · 同 record (episodic)</option>
+                    <option value="sentry">哨兵长跑自动录数 (sentry)</option>
+                    <option value="highlight">精彩片段缓冲录数 (highlight)</option>
+                    <option value="dagger">人机协同纠偏采数 (dagger)</option>
                   </select>
                 </label>
                 <label>
@@ -1119,6 +1157,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=2026120203"></script>
+  <script type="module" src="/static/app.js?v=2026120205"></script>
 </body>
 </html>

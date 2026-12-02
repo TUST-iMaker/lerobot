@@ -3600,12 +3600,35 @@ class WorkflowManager:
             self.state = "estop" if self.simulator.estop_latched else "idle"
         self._eval_ctx["status"] = "stopped"
         self._eval_ctx["ended_at"] = time.time()
-        self._eval_logs.append("[EVAL] 用户手动停止验证。")
-        self.log("[EVAL] Stopped eval_rollout.")
-        if had_proc and self.hardware.active_mode == "real" and not self.simulator.estop_latched:
-            await asyncio.sleep(0.15)
-            await self.resume_real_monitor_if_idle()
-        return {"status": "stopped", "workflow": self.active_workflow}
+        hold_position = not self.simulator.estop_latched
+        if hold_position:
+            self.simulator.torque_enabled = True
+            if had_proc and self.hardware.active_mode == "real":
+                await asyncio.sleep(0.15)
+                try:
+                    # Zero-jump lock at current encoder pose so the arm holds stiff instead of dropping
+                    await asyncio.to_thread(
+                        self.bridge.set_sync_mode,
+                        "sim_to_real",
+                        is_real_mode=True,
+                        safety_confirmed=True,
+                    )
+                    self._eval_logs.append("[EVAL] 已停止验证并上力僵直锁位（托住机械臂后可点右上角「点击卸力」或「蜷缩休眠」）。")
+                except Exception as exc:
+                    await asyncio.to_thread(self.bridge.set_torque, True, is_real_mode=True)
+                    self._eval_logs.append(f"[EVAL] 已停止验证并尝试保持扭矩锁位（{exc}）。")
+            else:
+                self._eval_logs.append("[EVAL] 已停止验证并保持当前姿态上力锁位。")
+        else:
+            self._eval_logs.append("[EVAL] 用户手动停止验证。")
+        self.log("[EVAL] Stopped eval_rollout (hold_position=%s)." % hold_position)
+        return {
+            "status": "stopped",
+            "workflow": self.active_workflow,
+            "hold_position": hold_position,
+            "torque_enabled": self.simulator.torque_enabled,
+            "estop_latched": self.simulator.estop_latched,
+        }
 
     def get_eval_status(self) -> dict[str, Any]:
         self._sync_process_state()
@@ -3678,3 +3701,193 @@ class WorkflowManager:
             json.dumps(new_runs, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         return {"status": "deleted", "id": run_id, "count": len(new_runs)}
+
+    # ------------------------------------------------------------------
+    # Tab 7: Training Loss / Fit Curve Metrics
+    # ------------------------------------------------------------------
+    @staticmethod
+    def parse_training_log_text(raw_text: str) -> list[dict[str, Any]]:
+        points: list[dict[str, Any]] = []
+        line_pat = re.compile(
+            r"step:(?P<step>\S+)\s+smpl:\S+\s+ep:\S+\s+epch:(?P<epoch>[\d.]+)\s+"
+            r"loss:(?P<loss>[\d.eE+-]+)\s+grdn:(?P<grdn>[\d.eE+-]+)\s+lr:(?P<lr>[\d.eE+-]+)"
+        )
+        l1_pat = re.compile(r"l1_loss:([\d.eE+-]+)")
+        kld_pat = re.compile(r"kld_loss:([\d.eE+-]+)")
+
+        def _parse_step_tok(tok: str) -> tuple[int, bool]:
+            t = tok.strip().upper()
+            if t.endswith("M"):
+                return int(round(float(t[:-1]) * 1_000_000)), True
+            if t.endswith("K"):
+                return int(round(float(t[:-1]) * 1_000)), True
+            return int(round(float(t))), False
+
+        raw_parsed: list[tuple[int, bool, dict[str, Any]]] = []
+        for raw_line in raw_text.splitlines():
+            s = raw_line.strip()
+            if not s:
+                continue
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    obj = json.loads(s)
+                    if "step" in obj and "loss" in obj:
+                        points.append(
+                            {
+                                "step": int(obj["step"]),
+                                "epoch": float(obj.get("epoch", 0.0)),
+                                "loss": float(obj["loss"]),
+                                "l1_loss": float(obj["l1_loss"]) if obj.get("l1_loss") is not None else None,
+                                "kld_loss": float(obj["kld_loss"]) if obj.get("kld_loss") is not None else None,
+                                "grad_norm": float(obj["grad_norm"]) if obj.get("grad_norm") is not None else None,
+                                "lr": float(obj["lr"]) if obj.get("lr") is not None else None,
+                            }
+                        )
+                        continue
+                except Exception:
+                    pass
+            m = line_pat.search(s)
+            if not m:
+                continue
+            try:
+                st_val, is_rounded = _parse_step_tok(m.group("step"))
+                l1_m = l1_pat.search(s)
+                kld_m = kld_pat.search(s)
+                rec = {
+                    "step": st_val,
+                    "epoch": float(m.group("epoch")),
+                    "loss": float(m.group("loss")),
+                    "l1_loss": float(l1_m.group(1)) if l1_m else None,
+                    "kld_loss": float(kld_m.group(1)) if kld_m else None,
+                    "grad_norm": float(m.group("grdn")),
+                    "lr": float(m.group("lr")),
+                }
+                raw_parsed.append((st_val, is_rounded, rec))
+            except Exception:
+                continue
+
+        if raw_parsed:
+            # Infer log_freq from early unrounded steps (e.g. 200, 400, 600, 800) so rounded "1K" collisions unfold cleanly
+            unrounded = [st for st, rnd, _ in raw_parsed if not rnd and st > 0]
+            stride = 0
+            if len(unrounded) >= 2 and unrounded[1] > unrounded[0]:
+                stride = unrounded[1] - unrounded[0]
+            elif len(unrounded) == 1:
+                stride = unrounded[0]
+
+            prev_step = 0
+            for idx, (st_val, is_rounded, rec) in enumerate(raw_parsed):
+                if stride > 0 and is_rounded:
+                    rec["step"] = (idx + 1) * stride
+                elif rec["step"] <= prev_step and stride > 0:
+                    rec["step"] = prev_step + stride
+                prev_step = rec["step"]
+                points.append(rec)
+
+        points.sort(key=lambda x: x["step"])
+        return points
+
+    def list_training_runs(self) -> dict[str, Any]:
+        ckpt_root = self.config.workspace_root / "models" / "checkpoints"
+        runs: list[dict[str, Any]] = []
+        if ckpt_root.is_dir():
+            for run_dir in sorted(ckpt_root.iterdir()):
+                if not run_dir.is_dir():
+                    continue
+                ckpts: list[int] = []
+                ck_sub = run_dir / "checkpoints"
+                if ck_sub.is_dir():
+                    for c in sorted(ck_sub.iterdir()):
+                        if c.is_dir() and c.name.isdigit():
+                            ckpts.append(int(c.name))
+                metrics_file = run_dir / "train_metrics.jsonl"
+                log_file = run_dir / "train.log"
+                has_metrics = metrics_file.is_file() or log_file.is_file()
+                try:
+                    mtime = (metrics_file if metrics_file.is_file() else run_dir).stat().st_mtime
+                    updated_at = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+                except Exception:
+                    updated_at = ""
+                runs.append(
+                    {
+                        "name": run_dir.name,
+                        "checkpoints": ckpts,
+                        "has_metrics": has_metrics,
+                        "updated_at": updated_at,
+                    }
+                )
+        runs.sort(key=lambda r: (r["has_metrics"], r["updated_at"]), reverse=True)
+        return {"runs": runs, "count": len(runs)}
+
+    def get_training_metrics(self, run_name: str) -> dict[str, Any]:
+        if ".." in run_name or "/" in run_name or "\\" in run_name:
+            raise ValueError("Invalid run_name.")
+        run_dir = self.config.workspace_root / "models" / "checkpoints" / run_name
+        if not run_dir.is_dir():
+            raise FileNotFoundError(f"Training run '{run_name}' not found.")
+
+        ckpts: list[int] = []
+        ck_sub = run_dir / "checkpoints"
+        if ck_sub.is_dir():
+            for c in sorted(ck_sub.iterdir()):
+                if c.is_dir() and c.name.isdigit():
+                    ckpts.append(int(c.name))
+
+        points: list[dict[str, Any]] = []
+        metrics_file = run_dir / "train_metrics.jsonl"
+        log_file = run_dir / "train.log"
+        if metrics_file.is_file():
+            points = self.parse_training_log_text(metrics_file.read_text(encoding="utf-8", errors="ignore"))
+        elif log_file.is_file():
+            points = self.parse_training_log_text(log_file.read_text(encoding="utf-8", errors="ignore"))
+
+        summary: dict[str, Any] = {
+            "total_points": len(points),
+            "max_step": points[-1]["step"] if points else 0,
+            "start_loss": points[0]["loss"] if points else None,
+            "final_loss": points[-1]["loss"] if points else None,
+            "final_l1": points[-1]["l1_loss"] if points else None,
+            "final_kld": points[-1]["kld_loss"] if points else None,
+            "latest_epoch": points[-1]["epoch"] if points else 0.0,
+            "best_loss": None,
+            "best_loss_step": None,
+            "fit_hint": "暂无曲线日志，可点「导入训练日志」粘贴 lerobot-train 输出生成拟合图。",
+        }
+        if points:
+            best_pt = min(points, key=lambda p: p["loss"])
+            summary["best_loss"] = best_pt["loss"]
+            summary["best_loss_step"] = best_pt["step"]
+            if len(points) >= 10:
+                tail = points[int(len(points) * 0.75) :]
+                tail_drop = tail[0]["loss"] - tail[-1]["loss"]
+                if tail[-1]["loss"] < 0.08 and abs(tail_drop) < 0.025:
+                    summary["fit_hint"] = "后期 Loss 已趋于平台极低值，建议在 Tab 8 对比 70%~80% 步数节点防过拟合"
+                elif tail_drop > 0.03:
+                    summary["fit_hint"] = "Loss 仍在明显下降，继续增加训练步数仍有提升空间"
+                else:
+                    summary["fit_hint"] = "曲线收敛平稳，可直接选用末端或最低 Loss 附近节点上真机验证"
+            else:
+                summary["fit_hint"] = "已解析训练日志，数据点较少可继续训练或补充完整日志"
+
+        return {
+            "run_name": run_name,
+            "checkpoints": ckpts,
+            "points": points,
+            "summary": summary,
+        }
+
+    def import_training_log(self, run_name: str, raw_text: str) -> dict[str, Any]:
+        clean = re.sub(r"[^a-zA-Z0-9_\-]", "_", run_name.strip())
+        if not clean:
+            raise ValueError("run_name cannot be empty.")
+        points = self.parse_training_log_text(raw_text)
+        if not points:
+            raise ValueError("未能从日志中解析出有效指标行（需包含 step:... loss:... grdn:... lr:...）。")
+        run_dir = self.config.workspace_root / "models" / "checkpoints" / clean
+        run_dir.mkdir(parents=True, exist_ok=True)
+        out_p = run_dir / "train_metrics.jsonl"
+        out_p.write_text(
+            "\n".join(json.dumps(pt, ensure_ascii=False) for pt in points) + "\n",
+            encoding="utf-8",
+        )
+        return self.get_training_metrics(clean)

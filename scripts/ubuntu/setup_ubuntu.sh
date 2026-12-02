@@ -189,6 +189,9 @@ run_cmd "Install workspace Studio & test/dev dependencies" "$UV_BIN" pip install
   "opencv-python-headless>=4.9.0,<4.14.0" \
   "pyyaml>=6.0.0,<7.0.0" \
   "pydantic>=2.0.0,<3.0.0" \
+  "pyarrow>=17.0.0" \
+  "accelerate>=1.0.0" \
+  "rerun-sdk>=0.24.0" \
   "pytest>=8.0.0" \
   "pytest-asyncio>=0.23.0" \
   "httpx>=0.27.0" \
