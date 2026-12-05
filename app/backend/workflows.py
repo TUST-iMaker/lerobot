@@ -3391,12 +3391,31 @@ class WorkflowManager:
         flags: list[str] = [
             f"--strategy.type={strategy_type}",
             f"--inference.type={inference_type}",
-            f"--policy.path={clean_policy}",
-            f"--robot.type={robot_type}",
-            f"--robot.port={f_port}",
-            f"--robot.id={f_id}",
-            f"--robot.calibration_dir={f_cal}",
         ]
+        if inference_type == "remote":
+            extra_keys = {tok.split("=", 1)[0] for tok in parsed_extra}
+            if "--inference.endpoint" not in extra_keys:
+                endpoint = clean_policy if clean_policy.startswith(("tcp/", "tls/", "quic/")) else "tcp/127.0.0.1:7447"
+                flags.append(f"--inference.endpoint={endpoint}")
+            if "--inference.deployment" not in extra_keys:
+                flags.append("--inference.deployment=manipulation")
+            if "--inference.mode" not in extra_keys:
+                flags.append("--inference.mode=chunk")
+            if "--inference.semantics" not in extra_keys:
+                flags.append("--inference.semantics=so101-degrees-gripper-percent-v1")
+            if "--inference.encoding" not in extra_keys:
+                flags.append("--inference.encoding=jpeg")
+        else:
+            flags.append(f"--policy.path={clean_policy}")
+
+        flags.extend(
+            [
+                f"--robot.type={robot_type}",
+                f"--robot.port={f_port}",
+                f"--robot.id={f_id}",
+                f"--robot.calibration_dir={f_cal}",
+            ]
+        )
         if cams_str:
             flags.append(f"--robot.cameras={cams_str}")
         if task.strip():
@@ -3405,7 +3424,12 @@ class WorkflowManager:
             [
                 f"--fps={fps:g}",
                 f"--duration={duration:g}",
-                f"--device={device}",
+            ]
+        )
+        if inference_type != "remote":
+            flags.append(f"--device={device}")
+        flags.extend(
+            [
                 f"--interpolation_multiplier={int(interpolation_multiplier)}",
                 f"--return_to_initial_position={'true' if return_to_initial_position else 'false'}",
                 f"--display_data={'true' if display_data else 'false'}",

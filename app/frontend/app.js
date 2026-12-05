@@ -4769,7 +4769,80 @@ async function refreshEvalRuns() {
   });
 }
 
+function syncEvalInferenceModeUI(forceMode) {
+  const sel = $("eval-inference");
+  if (!sel) return;
+  if (forceMode === "remote") {
+    sel.value = "remote";
+  } else if (forceMode === "local" && sel.value === "remote") {
+    sel.value = "sync";
+  }
+  const isRemote = sel.value === "remote";
+  const btnLocal = $("eval-mode-local");
+  const btnRemote = $("eval-mode-remote");
+  if (btnLocal && btnRemote) {
+    btnLocal.classList.toggle("btn-primary", !isRemote);
+    btnLocal.classList.toggle("btn-ghost", isRemote);
+    btnRemote.classList.toggle("btn-primary", isRemote);
+    btnRemote.classList.toggle("btn-ghost", !isRemote);
+  }
+  const modelWrap = $("eval-model-select-wrap");
+  if (modelWrap) modelWrap.style.display = isRemote ? "none" : "";
+  const devWrap = $("eval-device-wrap");
+  if (devWrap) {
+    devWrap.style.opacity = isRemote ? "0.45" : "";
+    const devSel = $("eval-device");
+    if (devSel) devSel.disabled = isRemote;
+  }
+  const pathLabel = $("eval-policy-path-label");
+  const pathInput = $("eval-policy-path");
+  if (isRemote) {
+    if (pathLabel) pathLabel.textContent = "--inference.endpoint (远程云端服务地址，默认 tcp/127.0.0.1:7447)";
+    if (pathInput) {
+      const cur = pathInput.value.trim();
+      if (cur && !/^(tcp|tls|quic)\//.test(cur)) {
+        state._lastLocalPolicyPath = cur;
+      }
+      if (!cur || !/^(tcp|tls|quic)\//.test(cur)) {
+        pathInput.value = state._lastRemoteEndpoint || "tcp/127.0.0.1:7447";
+      }
+      pathInput.placeholder = "tcp/127.0.0.1:7447";
+    }
+    const metaEl = $("eval-model-meta");
+    if (metaEl) {
+      const ep = pathInput?.value.trim() || "tcp/127.0.0.1:7447";
+      metaEl.innerHTML = `
+        <span class="chip chip-ok">模式: 远程云端推理 (Zenoh)</span>
+        <span class="chip">端点: ${ep}</span>
+        <span class="chip">deployment=manipulation</span>
+        <span class="chip">编码: JPEG</span>
+      `;
+    }
+  } else {
+    if (pathLabel) pathLabel.textContent = "--policy.path (可手动修改为任意路径或 HF repo_id)";
+    if (pathInput) {
+      const cur = pathInput.value.trim();
+      if (/^(tcp|tls|quic)\//.test(cur)) {
+        state._lastRemoteEndpoint = cur;
+        pathInput.value = state._lastLocalPolicyPath || $("eval-model-select")?.value || "";
+      }
+      pathInput.placeholder = "models/checkpoints/.../pretrained_model";
+      const found = (state.evalModels || []).find((m) => m.path === pathInput.value.trim());
+      renderEvalModelMeta(found);
+    }
+  }
+}
+
 function bindEvalWorkbench() {
+  $("eval-mode-local")?.addEventListener("click", () => {
+    syncEvalInferenceModeUI("local");
+    scheduleEvalCmdPreview();
+  });
+  $("eval-mode-remote")?.addEventListener("click", () => {
+    syncEvalInferenceModeUI("remote");
+    scheduleEvalCmdPreview();
+  });
+
   $("eval-model-select")?.addEventListener("change", (ev) => {
     const val = ev.target.value;
     if (val && $("eval-policy-path")) {
@@ -4805,13 +4878,21 @@ function bindEvalWorkbench() {
     if (!el) return;
     const evName = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
     el.addEventListener(evName, () => {
-      if (id === "eval-policy-path") {
-        const found = (state.evalModels || []).find((m) => m.path === el.value.trim());
-        renderEvalModelMeta(found);
+      if (id === "eval-inference") {
+        syncEvalInferenceModeUI();
+      } else if (id === "eval-policy-path") {
+        if ($("eval-inference")?.value === "remote") {
+          syncEvalInferenceModeUI();
+        } else {
+          const found = (state.evalModels || []).find((m) => m.path === el.value.trim());
+          renderEvalModelMeta(found);
+        }
       }
       scheduleEvalCmdPreview();
     });
   });
+
+  syncEvalInferenceModeUI();
 
   $("btn-eval-refresh-models")?.addEventListener("click", async () => {
     await refreshEvalModels();

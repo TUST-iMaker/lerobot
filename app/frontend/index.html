@@ -932,14 +932,19 @@
               </div>
 
               <div class="eval-model-row mt-8">
-                <label class="eval-model-select-wrap">
+                <div class="eval-mode-switch" style="grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin-bottom: 4px;">
+                  <span style="font-size: 12px; opacity: 0.8;">推理位置：</span>
+                  <button id="eval-mode-local" type="button" class="btn btn-sm btn-primary">💻 本地推理 (sync / rtc)</button>
+                  <button id="eval-mode-remote" type="button" class="btn btn-sm btn-ghost">☁️ 远程云端推理 (remote)</button>
+                </div>
+                <label id="eval-model-select-wrap" class="eval-model-select-wrap">
                   <span>本地模型 Checkpoint (自动扫描 models/checkpoints)</span>
                   <select id="eval-model-select" data-testid="eval-model-select">
                     <option value="">正在扫描本地模型...</option>
                   </select>
                 </label>
                 <label class="eval-policy-path-wrap">
-                  <span>--policy.path (可手动修改为任意路径或 HF repo_id)</span>
+                  <span id="eval-policy-path-label">--policy.path (可手动修改为任意路径或 HF repo_id)</span>
                   <input id="eval-policy-path" data-testid="eval-policy-path" type="text" placeholder="models/checkpoints/.../pretrained_model" />
                 </label>
               </div>
@@ -982,7 +987,7 @@
                   <span>--fps (控制频率)</span>
                   <input id="eval-fps" type="number" min="1" max="120" step="1" value="30" />
                 </label>
-                <label>
+                <label id="eval-device-wrap">
                   <span>--device</span>
                   <select id="eval-device">
                     <option value="cuda" selected>cuda</option>
